@@ -20,7 +20,7 @@
     fixedSecondsPerScreen: 180,
     pauseWhileScrubbing: true,
     useFastSeek: true,
-    minSeekIntervalMs: 36,
+    minSeekIntervalMs: 16,
     hapticFeedback: true,
     swipeScope: 'anywhere',
     desktopMouseSupport: true,
@@ -80,9 +80,9 @@
     $('fixedSecondsPerScreen').value = sec;
     $('secValue').textContent = `${sec} 秒`;
 
-    const interval = Number(config.minSeekIntervalMs || 36);
+    const interval = config.minSeekIntervalMs !== undefined ? Number(config.minSeekIntervalMs) : 16;
     $('minSeekIntervalMs').value = interval;
-    $('intervalValue').textContent = `${interval} ms`;
+    $('intervalValue').textContent = interval === 0 ? '0 ms (满速)' : `${interval} ms`;
 
     if (activeHost) {
       $('siteToggleRow').style.display = 'flex';

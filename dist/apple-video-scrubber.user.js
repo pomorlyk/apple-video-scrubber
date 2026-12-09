@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         丝滑进度条 · Apple-Style Video Scrubber
 // @namespace    https://local.apple-video-scrubber/
-// @version      1.1.0
-// @description  安卓/桌面浏览器视频进度条增强：快滑实时解码不卡帧、按视频长度自适应高灵敏度、按住不松手满屏任意续滑。
+// @version      1.2.0
+// @description  安卓/桌面浏览器视频进度条增强：120Hz纯GPU零重排渲染、零空等背靠背实时解码、智能高灵敏度与满屏不松手续滑。
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -35,7 +35,7 @@
     fixedSecondsPerScreen: 180, // 固定模式每屏秒数 (30 ~ 600)
     pauseWhileScrubbing: true,
     useFastSeek: true,
-    minSeekIntervalMs: 36,
+    minSeekIntervalMs: 16,
     hapticFeedback: true,
     swipeScope: 'anywhere', // 'anywhere' | 'videoOnly'
     desktopMouseSupport: true,
@@ -121,18 +121,58 @@
     return false;
   }
 
+  // Cached open Shadow DOM roots so we never run expensive full-page `querySelectorAll('*')` during scrubbing!
+  const _cachedShadowRoots = new Set();
+  let _lastDeepShadowScanTs = 0;
+
   /**
-   * Recursively collect all <video> elements including open Shadow DOMs.
+   * Fast <video> collector:
+   * - O(1) fast path via document.querySelectorAll('video') + cached Shadow DOM roots.
+   * - Only scans full DOM tree for new open Shadow DOMs when no video is found and cooldown elapsed.
    */
-  function collectVideos(root = document, out = []) {
+  function collectVideos(root = document, allowDeepShadowScan = false) {
+    const out = [];
     if (!root) return out;
     try {
       const vids = root.querySelectorAll('video');
       for (let i = 0; i < vids.length; i++) out.push(vids[i]);
-      const all = root.querySelectorAll('*');
-      for (let i = 0; i < all.length; i++) {
-        if (all[i].shadowRoot) {
-          collectVideos(all[i].shadowRoot, out);
+
+      if (_cachedShadowRoots.size > 0) {
+        _cachedShadowRoots.forEach((sr) => {
+          try {
+            if (!sr.host || !sr.host.isConnected) {
+              _cachedShadowRoots.delete(sr);
+              return;
+            }
+            const sv = sr.querySelectorAll('video');
+            for (let i = 0; i < sv.length; i++) out.push(sv[i]);
+          } catch (_) {
+            _cachedShadowRoots.delete(sr);
+          }
+        });
+      }
+
+      if (out.length === 0 && allowDeepShadowScan) {
+        const now = performance.now();
+        if (now - _lastDeepShadowScanTs >= 3000) {
+          _lastDeepShadowScanTs = now;
+          const scanRoot = (node) => {
+            try {
+              const all = node.querySelectorAll('*');
+              for (let i = 0; i < all.length; i++) {
+                const sr = all[i].shadowRoot;
+                if (sr) {
+                  _cachedShadowRoots.add(sr);
+                  const sv = sr.querySelectorAll('video');
+                  for (let j = 0; j < sv.length; j++) out.push(sv[j]);
+                  scanRoot(sr);
+                }
+              }
+            } catch (_) {
+              // ignore
+            }
+          };
+          scanRoot(root);
         }
       }
     } catch (_) {
@@ -287,12 +327,13 @@
   }
 
   /**
-   * Real-time Seek Controller v2 (Decode-Present Pipeline):
+   * Real-time Seek Controller v3 (Zero-Gap Back-to-Back Decode-Present Pipeline):
    * - Never aborts an active decode/network seek prematurely during fast swiping.
-   * - Waits for `seeked` + compositor paint frame (`requestAnimationFrame`) before
-   *   issuing the next jump, guaranteeing continuous visual frames even at high swipe speeds.
-   * - Dynamically adapts throttle interval based on real measured decode latency,
-   *   buffered state, and finger velocity.
+   * - Waits for `seeked` + 1 compositor paint frame (`requestAnimationFrame`) so every
+   *   decoded frame is visibly presented, then IMMEDIATELY dispatches the latest
+   *   `pendingTime` back-to-back with ZERO artificial sleep inside buffered ranges!
+   * - Mutes before pausing to prevent Android MediaCodec audio flush stalls, promotes
+   *   `preload="auto"` for eager segment caching, and skips redundant final seeks on release.
    */
   class RealtimeSeekController {
     constructor(getConfig) {
@@ -309,7 +350,8 @@
       this.lastUsedFastSeek = false;
       this.pendingTime = null;
       this.lastVelocity = 0;
-      this.avgSeekMs = 48;
+      this.lastIsFine = false;
+      this.avgSeekMs = 36;
       this.throttleTimer = null;
       this.watchdogTimer = null;
       this.probeTimer = null;
@@ -334,15 +376,9 @@
       this.lastUsedFastSeek = false;
       this.pendingTime = video.currentTime;
       this.lastVelocity = 0;
+      this.lastIsFine = false;
 
-      const cfg = this.getConfig();
-      if (cfg.pauseWhileScrubbing && this.wasPlaying) {
-        try {
-          video.pause();
-        } catch (_) {
-          // ignore
-        }
-      }
+      // Mute BEFORE pause so mobile audio decoders don't stall/click on flush
       if (!this.wasMuted) {
         try {
           video.muted = true;
@@ -352,35 +388,64 @@
         }
       }
 
+      const cfg = this.getConfig();
+      if (cfg.pauseWhileScrubbing && this.wasPlaying) {
+        try {
+          video.pause();
+        } catch (_) {
+          // ignore
+        }
+      }
+
+      // Hint browser to aggressively buffer around the scrubbed region
+      try {
+        if (video.preload === 'none' || video.preload === 'metadata') {
+          video.preload = 'auto';
+        }
+      } catch (_) {
+        // ignore
+      }
+
       video.addEventListener('seeked', this._boundOnSeeked);
       return range;
     }
 
     _computeEffectiveInterval(targetTime, velocityPxPerSec) {
       const cfg = this.getConfig();
-      const base = Math.max(24, Number(cfg.minSeekIntervalMs) || 36);
+      const base = clamp(Number(cfg.minSeekIntervalMs ?? 16), 0, 120);
       const buffered = this.video ? isTimeBuffered(this.video, targetTime) : true;
       const vel = Math.max(0, Number(velocityPxPerSec) || 0);
 
       if (buffered) {
-        // Inside buffered memory: stay super crisp, only add gentle coalescing at extreme swipe speeds
-        const velPad = vel > 520 ? clamp((vel - 520) * 0.032, 0, 42) : 0;
-        return Math.round(base + velPad);
+        // Inside buffered ranges: run at full hardware decode speed (zero artificial lag!)
+        return base;
       }
-      // Outside buffered ranges (network HLS/MP4 Range fetch): coalesce rapid skips so HTTP fetches finish and paint!
-      const netBase = Math.max(base, 64);
-      const velPad = vel > 360 ? clamp((vel - 360) * 0.085, 0, 105) : 0;
+      // Unbuffered network Range: keep coalescing tight (36~76ms) so frames refresh ~3x faster without flooding HTTP
+      const netBase = Math.max(base, 36);
+      const velPad = vel > 550 ? clamp((vel - 550) * 0.045, 0, 40) : 0;
       return Math.round(netBase + velPad);
     }
 
-    scrubTo(targetTime, velocityPxPerSec = 0) {
+    _quantizeTarget(t, velocityPxPerSec, isFine) {
+      if (isFine || !this.range || this.range.duration <= 30) return t;
+      // On Chromium without fastSeek, light quantization during ultra-fast sweeps reduces wasted B-frame work
+      const hasFastSeek = this.video && typeof this.video.fastSeek === 'function';
+      if (!hasFastSeek && velocityPxPerSec > 680) {
+        const step = velocityPxPerSec > 1300 ? 0.5 : 0.25;
+        return clamp(Math.round(t / step) * step, this.range.min, this.range.max);
+      }
+      return t;
+    }
+
+    scrubTo(targetTime, velocityPxPerSec = 0, isFine = false) {
       if (!this.active || !this.video || !this.range) return;
       const clamped = clamp(targetTime, this.range.min, this.range.max);
       this.pendingTime = clamped;
       this.lastVelocity = velocityPxPerSec;
+      this.lastIsFine = Boolean(isFine);
 
-      // If a seek is currently decoding, DO NOT cancel/abort it — let it finish painting,
-      // and `_onSeeked` will immediately jump straight to the latest `pendingTime`!
+      // Never cancel/abort an active hardware decode — let it finish painting,
+      // then `_releaseAfterPaint` will immediately jump back-to-back to the latest `pendingTime`!
       if (this.inFlight) return;
 
       const now = performance.now();
@@ -388,16 +453,17 @@
       const effectiveInterval = this._computeEffectiveInterval(clamped, velocityPxPerSec);
 
       if (elapsed >= effectiveInterval) {
-        this._dispatch(clamped, false);
-      } else {
-        // Always refresh timer so stopping a fast swipe still renders promptly
-        clearTimeout(this.throttleTimer);
-        const delay = Math.max(8, effectiveInterval - elapsed);
+        this._dispatch(this._quantizeTarget(clamped, velocityPxPerSec, isFine), false);
+      } else if (!this.throttleTimer) {
+        const delay = Math.max(4, effectiveInterval - elapsed);
         this.throttleTimer = setTimeout(() => {
           this.throttleTimer = null;
           if (this.active && !this.inFlight && this.pendingTime !== null) {
-            if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.02) {
-              this._dispatch(this.pendingTime, false);
+            if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.015) {
+              this._dispatch(
+                this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine),
+                false
+              );
             }
           }
         }, delay);
@@ -450,17 +516,19 @@
         if (this.active && this.inFlight && this.video && !this.video.seeking) {
           this._releaseAfterPaint();
         }
-      }, 90);
+      }, 72);
 
-      // Patient watchdog: never kill healthy in-flight decoding/network seeks at 320ms!
-      // Only intervene if truly stalled well beyond measured decode latency.
-      const watchdogMs = Math.round(clamp(this.avgSeekMs * 4.0, 950, 1800));
+      // Patient watchdog: never kill healthy in-flight decoding/network seeks!
+      const watchdogMs = Math.round(clamp(this.avgSeekMs * 3.8, 880, 1600));
       this.watchdogTimer = setTimeout(() => {
         this.watchdogTimer = null;
         if (!this.active || !this.inFlight) return;
         this.inFlight = false;
-        if (this.pendingTime !== null && Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.08) {
-          this._dispatch(this.pendingTime, false);
+        if (this.pendingTime !== null && Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.06) {
+          this._dispatch(
+            this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine),
+            false
+          );
         }
       }, watchdogMs);
     }
@@ -472,7 +540,8 @@
       this.watchdogTimer = null;
       this.probeTimer = null;
 
-      // Wait one animation frame so the GPU compositor presents the newly decoded frame visibly!
+      // Wait exactly 1 compositor frame so the newly decoded video frame is visibly presented on screen,
+      // then IMMEDIATELY fire the next seek back-to-back!
       if (this.presentRaf !== null) cancelAnimationFrame(this.presentRaf);
       this.presentRaf = requestAnimationFrame(() => {
         this.presentRaf = null;
@@ -480,21 +549,25 @@
         if (!this.active || this.pendingTime === null) return;
 
         const diff = Math.abs(this.pendingTime - this.lastDispatchedTime);
-        if (diff <= 0.025) return;
+        if (diff <= 0.018) return;
 
-        const effectiveInterval = this._computeEffectiveInterval(this.pendingTime, this.lastVelocity);
+        const target = this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine);
+        const effectiveInterval = this._computeEffectiveInterval(target, this.lastVelocity);
         const elapsed = performance.now() - this.lastDispatchTs;
         if (elapsed >= effectiveInterval) {
-          this._dispatch(this.pendingTime, false);
+          this._dispatch(target, false);
         } else if (!this.throttleTimer) {
           this.throttleTimer = setTimeout(() => {
             this.throttleTimer = null;
             if (this.active && !this.inFlight && this.pendingTime !== null) {
-              if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.02) {
-                this._dispatch(this.pendingTime, false);
+              if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.018) {
+                this._dispatch(
+                  this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine),
+                  false
+                );
               }
             }
-          }, Math.max(8, effectiveInterval - elapsed));
+          }, Math.max(4, effectiveInterval - elapsed));
         }
       });
     }
@@ -502,7 +575,7 @@
     _onSeeked() {
       if (!this.active) return;
       if (this.lastDispatchTs > 0) {
-        const dt = clamp(performance.now() - this.lastDispatchTs, 16, 700);
+        const dt = clamp(performance.now() - this.lastDispatchTs, 12, 700);
         this.avgSeekMs = this.avgSeekMs * 0.65 + dt * 0.35;
       }
       this._releaseAfterPaint();
@@ -518,7 +591,7 @@
       const needExactSeek =
         finalTime !== null &&
         Number.isFinite(finalTime) &&
-        (this.lastUsedFastSeek || Math.abs(video.currentTime - finalTime) > 0.035);
+        (this.lastUsedFastSeek || Math.abs(video.currentTime - finalTime) > 0.04);
 
       this._clearPendingTimers();
       video.removeEventListener('seeked', this._boundOnSeeked);
@@ -531,17 +604,17 @@
       this.didMute = false;
 
       const finishResume = () => {
-        if (shouldRestoreMute) {
-          try {
-            video.muted = prevMuted;
-          } catch (_) {
-            // ignore
-          }
-        }
         if (shouldResume) {
           try {
             const p = video.play();
             if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) {
+            // ignore
+          }
+        }
+        if (shouldRestoreMute) {
+          try {
+            video.muted = prevMuted;
           } catch (_) {
             // ignore
           }
@@ -557,7 +630,7 @@
           clearTimeout(fallbackTimer);
           finishResume();
         };
-        const fallbackTimer = setTimeout(onceResume, 140);
+        const fallbackTimer = setTimeout(onceResume, 120);
         video.addEventListener('seeked', onceResume, { once: true });
         try {
           video.currentTime = finalTime;
@@ -638,6 +711,28 @@
       this.settingsOpen = false;
       this.scanTimer = null;
       this.suppressClickUntil = 0;
+      this._scrubUIRaf = null;
+      this._pendingScrubUI = null;
+      this._perfScrubTimer = null;
+      this._cachedTrackW = 0;
+      this._cachedApTrackW = 0;
+      this._lastApRectKey = '';
+      this._lastIdleMetricTs = 0;
+      this._lastIdleLayoutTs = 0;
+      this._uiCache = {
+        hudTime: '',
+        hudDur: '',
+        hudDelta: '',
+        hudTier: '',
+        hudColor: '',
+        hudHint: '',
+        hudHintVis: '',
+        fbarCur: '',
+        fbarDur: '',
+        playIcon: '',
+        apMute: '',
+        apRate: '',
+      };
 
       this._init();
     }
@@ -821,8 +916,8 @@
     /* ===========================
      * Video Detection & Scoring
      * =========================== */
-    _findBestVideo(touchX = null, touchY = null) {
-      const videos = collectVideos(document);
+    _findBestVideo(touchX = null, touchY = null, allowDeepShadowScan = false) {
+      const videos = collectVideos(document, allowDeepShadowScan);
       if (!videos.length) return null;
 
       const fsEl = getFullscreenElement();
@@ -881,7 +976,10 @@
 
     _startVideoScanner() {
       const tick = () => {
-        const v = this._findBestVideo();
+        // NEVER run heavy video/DOM scanning while user is actively scrubbing or dragging!
+        if (this.gesture.state === 'SCRUBBING' || this.barMove.active) return;
+
+        const v = this._findBestVideo(null, null, true);
         this.activeVideo = v;
 
         if (!this.isTopFrame && v) {
@@ -925,18 +1023,38 @@
       };
 
       tick();
-      this.scanTimer = setInterval(tick, 500);
+      this.scanTimer = setInterval(tick, 800);
 
-      const syncLoop = () => {
-        if (this.activeVideo || this.remoteVideoState) {
-          this._syncAppleOverlayLayout();
-          if (this.gesture.state !== 'SCRUBBING') {
+      // Zero-thrashing idle sync loop: completely yields CPU/GPU during active scrubbing!
+      const syncLoop = (ts) => {
+        if (this.gesture.state !== 'SCRUBBING' && !this.barMove.active && (this.activeVideo || this.remoteVideoState)) {
+          if (ts - this._lastIdleMetricTs >= 50) {
+            this._lastIdleMetricTs = ts;
             this._syncFloatingBarMetrics();
+          }
+          if (ts - this._lastIdleLayoutTs >= 260) {
+            this._lastIdleLayoutTs = ts;
+            this._syncAppleOverlayLayout();
           }
         }
         this.uiSyncRaf = requestAnimationFrame(syncLoop);
       };
       this.uiSyncRaf = requestAnimationFrame(syncLoop);
+
+      // Update overlay promptly on passive page scroll (only when not scrubbing)
+      let scrollPending = false;
+      window.addEventListener(
+        'scroll',
+        () => {
+          if (scrollPending || this.gesture.state === 'SCRUBBING') return;
+          scrollPending = true;
+          requestAnimationFrame(() => {
+            scrollPending = false;
+            if (this.gesture.state !== 'SCRUBBING') this._syncAppleOverlayLayout();
+          });
+        },
+        { passive: true, capture: true }
+      );
     }
 
     /* ===========================
@@ -980,7 +1098,7 @@
         if (data.type === 'REMOTE_SCRUB_START') {
           this.seekCtrl.begin(v);
         } else if (data.type === 'REMOTE_SCRUB_TO') {
-          this.seekCtrl.scrubTo(data.time, data.velocity || 0);
+          this.seekCtrl.scrubTo(data.time, data.velocity || 0, Boolean(data.isFine));
         } else if (data.type === 'REMOTE_SCRUB_END') {
           this.seekCtrl.end(true);
         } else if (data.type === 'REMOTE_TOGGLE_PLAY') {
@@ -1352,6 +1470,43 @@
       return null;
     }
 
+    _setPerfScrubMode(active) {
+      if (!this.ui) return;
+      clearTimeout(this._perfScrubTimer);
+      this._perfScrubTimer = null;
+      if (active) {
+        if (this.ui.hud) this.ui.hud.classList.add('perf-scrub');
+        if (this.ui.fbar) this.ui.fbar.classList.add('perf-scrub');
+        // Cache track widths once at scrub start to avoid reading layout on every frame!
+        if (this.ui.fbarTrack) {
+          this._cachedTrackW = this.ui.fbarTrack.offsetWidth || this._cachedTrackW || 160;
+        }
+        if (this.ui.apTrack) {
+          this._cachedApTrackW = this.ui.apTrack.offsetWidth || this._cachedApTrackW || 240;
+        }
+      } else {
+        this._perfScrubTimer = setTimeout(() => {
+          this._perfScrubTimer = null;
+          if (this.gesture.state === 'SCRUBBING') return;
+          if (this.ui && this.ui.hud) this.ui.hud.classList.remove('perf-scrub');
+          if (this.ui && this.ui.fbar) this.ui.fbar.classList.remove('perf-scrub');
+        }, 220);
+      }
+    }
+
+    _scheduleScrubUIUpdate(virtualTime, delta, range, tier) {
+      this._pendingScrubUI = { virtualTime, delta, range, tier };
+      if (this._scrubUIRaf !== null) return;
+      this._scrubUIRaf = requestAnimationFrame(() => {
+        this._scrubUIRaf = null;
+        const job = this._pendingScrubUI;
+        this._pendingScrubUI = null;
+        if (!job) return;
+        this._renderHUD(job.virtualTime, job.delta, job.range, job.tier);
+        this._syncFloatingBarMetrics(job.virtualTime, job.range);
+      });
+    }
+
     /* ===========================
      * Scrubbing Core Math
      * =========================== */
@@ -1378,6 +1533,7 @@
 
       this._clearLongPress();
       this._setScrubTouchLock(true);
+      this._setPerfScrubMode(true);
 
       const now = performance.now();
       this.gesture.state = 'SCRUBBING';
@@ -1395,15 +1551,12 @@
 
       if (this.config.hapticFeedback) vibrate(8);
       this._wakeFloatingBar();
-      this._renderHUD(
-        this.gesture.virtualTime,
-        0,
-        range,
-        getPrecisionTier(0, range.duration, source, this.config.sensitivityMultiplier)
-      );
+      const initTier = getPrecisionTier(0, range.duration, source, this.config.sensitivityMultiplier);
+      this._renderHUD(this.gesture.virtualTime, 0, range, initTier);
+      this._syncFloatingBarMetrics(this.gesture.virtualTime, range);
 
       if (explicitStartTime !== null) {
-        this._dispatchTarget(this.gesture.virtualTime, 0);
+        this._dispatchTarget(this.gesture.virtualTime, 0, false);
       }
       return true;
     }
@@ -1481,7 +1634,8 @@
         g.range.max
       );
 
-      this._dispatchTarget(g.virtualTime, g.velocityPxPerSec);
+      const isFineTier = tier.id === 'half' || tier.id === 'fine' || tier.id === 'frame';
+      this._dispatchTarget(g.virtualTime, g.velocityPxPerSec, isFineTier);
 
       const displayTier =
         velBoost > 1.25 && tier.id === 'normal'
@@ -1493,22 +1647,34 @@
           : tier;
 
       const delta = g.virtualTime - g.startVideoTime;
-      this._renderHUD(g.virtualTime, delta, g.range, displayTier);
-      this._syncFloatingBarMetrics(g.virtualTime, g.range);
+      // Coalesce high-frequency 120Hz/240Hz touchmove DOM updates into 1 clean GPU compositor frame!
+      this._scheduleScrubUIUpdate(g.virtualTime, delta, g.range, displayTier);
     }
 
-    _dispatchTarget(t, velocityPxPerSec = 0) {
+    _dispatchTarget(t, velocityPxPerSec = 0, isFine = false) {
       if (this.gesture.usingRemote) {
-        this._sendRemote({ type: 'REMOTE_SCRUB_TO', time: t, velocity: velocityPxPerSec });
+        this._sendRemote({ type: 'REMOTE_SCRUB_TO', time: t, velocity: velocityPxPerSec, isFine });
         if (this.remoteVideoState) this.remoteVideoState.currentTime = t;
       } else {
-        this.seekCtrl.scrubTo(t, velocityPxPerSec);
+        this.seekCtrl.scrubTo(t, velocityPxPerSec, isFine);
       }
     }
 
     _finishScrub() {
       this._clearLongPress();
       this._setScrubTouchLock(false);
+      this._setPerfScrubMode(false);
+
+      if (this._scrubUIRaf !== null) {
+        cancelAnimationFrame(this._scrubUIRaf);
+        this._scrubUIRaf = null;
+      }
+      const lastJob = this._pendingScrubUI;
+      this._pendingScrubUI = null;
+      if (lastJob) {
+        this._renderHUD(lastJob.virtualTime, lastJob.delta, lastJob.range, lastJob.tier);
+        this._syncFloatingBarMetrics(lastJob.virtualTime, lastJob.range);
+      }
 
       if (this.gesture.barActiveEl) {
         this.gesture.barActiveEl.classList.remove('scrubbing');
@@ -1586,6 +1752,13 @@
           opacity: 1;
           transform: translate(-50%, 0) scale(1);
         }
+        /* Free mobile GPU bandwidth from expensive live backdrop blur over decoding video during active scrubbing */
+        .hud.perf-scrub,
+        .fbar.perf-scrub {
+          -webkit-backdrop-filter: none !important;
+          backdrop-filter: none !important;
+          background: rgba(18, 18, 22, 0.90) !important;
+        }
         .hud-top {
           display: flex;
           align-items: baseline;
@@ -1626,14 +1799,20 @@
         .hud-buf {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           background: rgba(255, 255, 255, 0.32);
           border-radius: 999px;
         }
         .hud-fill {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           background: #ffffff;
           border-radius: 999px;
         }
@@ -1797,31 +1976,34 @@
         .ftrack-buf {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           border-radius: 999px;
           background: rgba(255, 255, 255, 0.34);
         }
         .ftrack-fill {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           border-radius: 999px;
           background: #ffffff;
         }
         .ftrack-thumb {
           position: absolute;
           top: 50%;
-          left: 0%;
+          left: -7px;
           width: 14px;
           height: 14px;
           border-radius: 50%;
           background: #fff;
           box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
-          transform: translate(-50%, -50%) scale(0.95);
-          transition: transform 0.12s ease;
-        }
-        .fbar.scrubbing .ftrack-thumb {
-          transform: translate(-50%, -50%) scale(1.22);
+          transform: translate3d(0px, -50%, 0) scale(0.95);
+          will-change: transform;
         }
 
         /* ===== Quick In-Page Settings Sheet ===== */
@@ -2108,31 +2290,34 @@
         .ap-track-buf {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           border-radius: 999px;
           background: rgba(255, 255, 255, 0.36);
         }
         .ap-track-fill {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           border-radius: 999px;
           background: #ffffff;
         }
         .ap-track-thumb {
           position: absolute;
           top: 50%;
-          left: 0%;
+          left: -7px;
           width: 14px;
           height: 14px;
           border-radius: 50%;
           background: #ffffff;
           box-shadow: 0 1px 6px rgba(0, 0, 0, 0.55);
-          transform: translate(-50%, -50%) scale(0.95);
-          transition: transform 0.12s ease;
-        }
-        .aplayer.scrubbing .ap-track-thumb {
-          transform: translate(-50%, -50%) scale(1.25);
+          transform: translate3d(0px, -50%, 0) scale(0.95);
+          will-change: transform;
         }
         .ap-time-row {
           display: flex;
@@ -2371,6 +2556,7 @@
         apPlayBtn: shadow.querySelector('.ap-play-btn'),
         apFwdBtn: shadow.querySelector('.ap-fwd-btn'),
         apTrackWrap: shadow.querySelector('.ap-track-wrap'),
+        apTrack: shadow.querySelector('.ap-track'),
         apBuf: shadow.querySelector('.ap-track-buf'),
         apFill: shadow.querySelector('.ap-track-fill'),
         apThumb: shadow.querySelector('.ap-track-thumb'),
@@ -2390,6 +2576,7 @@
         miniTime: shadow.querySelector('.mini-time'),
         playBtn: shadow.querySelector('.play-btn'),
         trackWrap: shadow.querySelector('.ftrack-wrap'),
+        fbarTrack: shadow.querySelector('.ftrack'),
         fbarCur: shadow.querySelector('.fbar-cur'),
         fbarDur: shadow.querySelector('.fbar-dur'),
         fbarBuf: shadow.querySelector('.ftrack-buf'),
@@ -2861,14 +3048,19 @@
 
       const ap = this.ui.aplayer;
       const wasActive = ap.classList.contains('active');
-      ap.classList.add('active');
-      ap.classList.toggle('fullscreen', Boolean(getFullscreenElement()));
-      ap.classList.toggle('compact', visH < 215 || visW < 360);
-      ap.classList.toggle('wide', visW >= 580 && visH >= 320);
-      ap.style.left = `${visLeft}px`;
-      ap.style.top = `${visTop}px`;
-      ap.style.width = `${visW}px`;
-      ap.style.height = `${visH}px`;
+      const isFs = Boolean(getFullscreenElement());
+      const rectKey = `${Math.round(visLeft)},${Math.round(visTop)},${Math.round(visW)},${Math.round(visH)},${isFs ? 1 : 0}`;
+      if (!wasActive || rectKey !== this._lastApRectKey) {
+        this._lastApRectKey = rectKey;
+        ap.classList.add('active');
+        ap.classList.toggle('fullscreen', isFs);
+        ap.classList.toggle('compact', visH < 215 || visW < 360);
+        ap.classList.toggle('wide', visW >= 580 && visH >= 320);
+        ap.style.left = `${visLeft}px`;
+        ap.style.top = `${visTop}px`;
+        ap.style.width = `${visW}px`;
+        ap.style.height = `${visH}px`;
+      }
 
       if (!wasActive) {
         this._showAppleControls(true);
@@ -2893,6 +3085,9 @@
       const maxXPct = 100 - minXPct;
       this.ui.fbar.style.left = `${clamp(pos.xPct, minXPct, maxXPct)}%`;
       this.ui.fbar.style.top = `${clamp(pos.yPct, 6, 93)}%`;
+      if (this.ui.fbarTrack && this.ui.fbarTrack.offsetWidth) {
+        this._cachedTrackW = this.ui.fbarTrack.offsetWidth;
+      }
     }
 
     _updateFloatingBarVisibility() {
@@ -2958,31 +3153,68 @@
         return;
       }
 
-      const pct = dur > 0 ? clamp(((cur - min) / dur) * 100, 0, 100) : 0;
-      const bufPct = dur > 0 ? clamp(((bufEnd - min) / dur) * 100, 0, 100) : 0;
+      const ratio = dur > 0 ? clamp((cur - min) / dur, 0, 1) : 0;
+      const bufRatio = dur > 0 ? clamp((bufEnd - min) / dur, 0, 1) : 0;
+      const isScrubbing = this.gesture.state === 'SCRUBBING';
 
       const curStr = formatTime(cur - min);
       const durStr = formatTime(dur);
+      const cache = this._uiCache;
 
       if (barShown) {
-        this.ui.fbarCur.textContent = curStr;
-        this.ui.fbarDur.textContent = durStr;
-        this.ui.miniTime.textContent = curStr;
-        this.ui.fbarFill.style.width = `${pct.toFixed(2)}%`;
-        this.ui.fbarBuf.style.width = `${bufPct.toFixed(2)}%`;
-        this.ui.fbarThumb.style.left = `${pct.toFixed(2)}%`;
-        this.ui.playBtn.textContent = paused ? '▶' : '❚❚';
+        if (curStr !== cache.fbarCur) {
+          cache.fbarCur = curStr;
+          this.ui.fbarCur.textContent = curStr;
+          this.ui.miniTime.textContent = curStr;
+        }
+        if (durStr !== cache.fbarDur) {
+          cache.fbarDur = durStr;
+          this.ui.fbarDur.textContent = durStr;
+        }
+        const trackW =
+          (isScrubbing && this._cachedTrackW) ||
+          (this.ui.fbarTrack && this.ui.fbarTrack.offsetWidth) ||
+          this._cachedTrackW ||
+          160;
+        if (!isScrubbing && trackW > 0) this._cachedTrackW = trackW;
+
+        this.ui.fbarFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+        this.ui.fbarBuf.style.transform = `scaleX(${bufRatio.toFixed(4)})`;
+        this.ui.fbarThumb.style.transform = `translate3d(${(ratio * trackW).toFixed(1)}px, -50%, 0) scale(${isScrubbing ? 1.24 : 0.95})`;
+
+        const playIcon = paused ? '▶' : '❚❚';
+        if (playIcon !== cache.playIcon) {
+          cache.playIcon = playIcon;
+          this.ui.playBtn.textContent = playIcon;
+        }
       }
 
       if (apShown) {
-        if (this.ui.apCur) this.ui.apCur.textContent = curStr;
-        if (this.ui.apDur) this.ui.apDur.textContent = durStr;
-        if (this.ui.apFill) this.ui.apFill.style.width = `${pct.toFixed(2)}%`;
-        if (this.ui.apBuf) this.ui.apBuf.style.width = `${bufPct.toFixed(2)}%`;
-        if (this.ui.apThumb) this.ui.apThumb.style.left = `${pct.toFixed(2)}%`;
-        this.ui.apPlayBtn.textContent = paused ? '▶' : '❚❚';
-        this.ui.apMuteBtn.textContent = muted ? '🔇' : '🔊';
-        this.ui.apRateBtn.textContent = `${Number(rate.toFixed(2))}×`;
+        if (this.ui.apCur && curStr !== this.ui.apCur.textContent) this.ui.apCur.textContent = curStr;
+        if (this.ui.apDur && durStr !== this.ui.apDur.textContent) this.ui.apDur.textContent = durStr;
+        if (this.ui.apFill) this.ui.apFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+        if (this.ui.apBuf) this.ui.apBuf.style.transform = `scaleX(${bufRatio.toFixed(4)})`;
+        if (this.ui.apThumb) {
+          const apW =
+            (isScrubbing && this._cachedApTrackW) ||
+            (this.ui.apTrack && this.ui.apTrack.offsetWidth) ||
+            this._cachedApTrackW ||
+            240;
+          if (!isScrubbing && apW > 0) this._cachedApTrackW = apW;
+          this.ui.apThumb.style.transform = `translate3d(${(ratio * apW).toFixed(1)}px, -50%, 0) scale(${isScrubbing ? 1.25 : 0.95})`;
+        }
+        const playIcon = paused ? '▶' : '❚❚';
+        if (this.ui.apPlayBtn.textContent !== playIcon) this.ui.apPlayBtn.textContent = playIcon;
+        const muteIcon = muted ? '🔇' : '🔊';
+        if (muteIcon !== cache.apMute) {
+          cache.apMute = muteIcon;
+          this.ui.apMuteBtn.textContent = muteIcon;
+        }
+        const rateStr = `${Number(rate.toFixed(2))}×`;
+        if (rateStr !== cache.apRate) {
+          cache.apRate = rateStr;
+          this.ui.apRateBtn.textContent = rateStr;
+        }
       }
     }
 
@@ -2991,33 +3223,65 @@
       clearTimeout(this.hudHideTimer);
 
       const relCur = targetTime - range.min;
-      const pct = range.duration > 0 ? clamp((relCur / range.duration) * 100, 0, 100) : 0;
+      const ratio = range.duration > 0 ? clamp(relCur / range.duration, 0, 1) : 0;
       const bufEnd = this.activeVideo
         ? getBufferedEnd(this.activeVideo, targetTime)
         : this.remoteVideoState
         ? this.remoteVideoState.bufferedEnd || targetTime
         : targetTime;
-      const bufPct = range.duration > 0 ? clamp(((bufEnd - range.min) / range.duration) * 100, 0, 100) : 0;
+      const bufRatio = range.duration > 0 ? clamp((bufEnd - range.min) / range.duration, 0, 1) : 0;
 
-      this.ui.hudTime.textContent = formatTime(relCur);
-      this.ui.hudDur.textContent = `/ ${formatTime(range.duration)}`;
-      this.ui.hudDelta.textContent = formatDelta(delta);
-      this.ui.hudFill.style.width = `${pct.toFixed(2)}%`;
-      this.ui.hudBuf.style.width = `${bufPct.toFixed(2)}%`;
-      this.ui.hudTier.textContent = tier.label;
-      this.ui.hudTier.style.color = tier.color || '#fff';
+      const cache = this._uiCache;
+      const tStr = formatTime(relCur);
+      const dStr = `/ ${formatTime(range.duration)}`;
+      const deltaStr = formatDelta(delta);
+      const tierColor = tier.color || '#fff';
+
+      if (tStr !== cache.hudTime) {
+        cache.hudTime = tStr;
+        this.ui.hudTime.textContent = tStr;
+      }
+      if (dStr !== cache.hudDur) {
+        cache.hudDur = dStr;
+        this.ui.hudDur.textContent = dStr;
+      }
+      if (deltaStr !== cache.hudDelta) {
+        cache.hudDelta = deltaStr;
+        this.ui.hudDelta.textContent = deltaStr;
+      }
+      this.ui.hudFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      this.ui.hudBuf.style.transform = `scaleX(${bufRatio.toFixed(4)})`;
+
+      if (tier.label !== cache.hudTier) {
+        cache.hudTier = tier.label;
+        this.ui.hudTier.textContent = tier.label;
+      }
+      if (tierColor !== cache.hudColor) {
+        cache.hudColor = tierColor;
+        this.ui.hudTier.style.color = tierColor;
+      }
 
       if (this.config.sensitivityMode === 'apple' && this.config.showPrecisionGuide) {
-        this.ui.hudHint.style.display = '';
-        this.ui.hudHint.textContent =
+        if (cache.hudHintVis !== 'show') {
+          cache.hudHintVis = 'show';
+          this.ui.hudHint.style.display = '';
+        }
+        const hintStr =
           this.gesture.source === 'bar'
             ? '不松手满屏续滑 · ↑↓远离精细微调'
             : '不松手满屏续滑 · ↑快进 · ↓精细微调';
-      } else {
+        if (hintStr !== cache.hudHint) {
+          cache.hudHint = hintStr;
+          this.ui.hudHint.textContent = hintStr;
+        }
+      } else if (cache.hudHintVis !== 'hide') {
+        cache.hudHintVis = 'hide';
         this.ui.hudHint.style.display = 'none';
       }
 
-      this.ui.hud.classList.add('visible');
+      if (!this.ui.hud.classList.contains('visible')) {
+        this.ui.hud.classList.add('visible');
+      }
     }
 
     _scheduleHideHUD() {
