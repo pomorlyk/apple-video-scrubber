@@ -1,14 +1,15 @@
 // ==UserScript==
 // @name         丝滑进度条 · Apple-Style Video Scrubber
 // @namespace    https://local.apple-video-scrubber/
-// @version      1.0.0
-// @description  安卓/桌面浏览器视频进度条增强：全屏任意位置横滑 + 可停靠悬浮进度条，支持苹果风格可变精细度与实时画面预览。
+// @version      1.1.0
+// @description  安卓/桌面浏览器视频进度条增强：快滑实时解码不卡帧、按视频长度自适应高灵敏度、按住不松手满屏任意续滑。
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
 // @run-at       document-start
 // ==/UserScript==
+
 (() => {
   'use strict';
 
@@ -28,8 +29,10 @@
     floatingBarLocked: false, // 锁定位置与大小，防误拖
     floatingBarPos: { xPct: 50, yPct: 86 },
     floatingBarPosWide: { xPct: 76, yPct: 86 }, // 展开大屏默认偏右，适配右手单手持机
-    sensitivityMode: 'apple', // 'apple' | 'fixed' | 'proportional'
-    fixedSecondsPerScreen: 90,
+    sensitivityMode: 'apple', // 'apple' (智能全片自适应+微调) | 'proportional' (全片100%) | 'fixed' (固定秒数/屏)
+    sensitivityMultiplier: 1.2, // 智能模式灵敏度倍率 (0.5 ~ 3.0)
+    fastSwipeBoost: true, // 快速甩动自动加速
+    fixedSecondsPerScreen: 180, // 固定模式每屏秒数 (30 ~ 600)
     pauseWhileScrubbing: true,
     useFastSeek: true,
     minSeekIntervalMs: 36,
@@ -104,6 +107,20 @@
     return currentTime;
   }
 
+  function isTimeBuffered(video, targetTime) {
+    try {
+      const b = video.buffered;
+      for (let i = 0; i < b.length; i++) {
+        if (targetTime >= b.start(i) - 0.25 && targetTime <= b.end(i) + 0.25) {
+          return true;
+        }
+      }
+    } catch (_) {
+      // ignore
+    }
+    return false;
+  }
+
   /**
    * Recursively collect all <video> elements including open Shadow DOMs.
    */
@@ -144,19 +161,84 @@
     return false;
   }
 
-  function getPrecisionTier(dy, duration, fixedSecondsPerScreen) {
+  /**
+   * Adaptive one-screen span (in seconds) for Apple mode so short clips stay precise
+   * while long videos (30m / 2h) scrub effortlessly without endless swiping.
+   */
+  function computeAdaptiveBaseSpan(duration, sensitivityMultiplier = 1.2) {
+    const mult = clamp(Number(sensitivityMultiplier) || 1.2, 0.4, 3.0);
+    if (!Number.isFinite(duration) || duration <= 0) return 90 * mult;
+    let coverage;
+    if (duration <= 180) {
+      coverage = 1.0;
+    } else {
+      const logMin = Math.log10(180);
+      const logMax = Math.log10(7200);
+      const t = clamp((Math.log10(duration) - logMin) / (logMax - logMin), 0, 1.35);
+      coverage = clamp(1.0 - 0.58 * Math.pow(t, 0.85), 0.34, 1.0);
+    }
+    const rawSpan = duration * coverage * mult;
+    return clamp(rawSpan, Math.min(duration, 15), Math.max(duration * 1.4, 30));
+  }
+
+  function getPrecisionTier(dy, duration, source = 'screen', sensitivityMultiplier = 1.2) {
     // dy = currentY - anchorY (negative = finger moved UP, positive = finger moved DOWN)
-    // Scale vertical tier thresholds with viewport height so Z Fold split-screen / landscape
-    // and tall cover screens all reach every precision tier comfortably.
     const vh = Math.max(window.innerHeight || 640, 260);
-    const vUnit = clamp(vh * 0.095, 30, 56);
+
+    if (source === 'bar') {
+      // True iPhone AVPlayer behavior: dragging on the bar stays 1x within a generous deadzone;
+      // pulling AWAY from the bar (either UP or DOWN, critical when bar sits near bottom!)
+      // smoothly enters Apple fine-scrubbing tiers without jumping.
+      const absDy = Math.abs(dy);
+      const deadZone = clamp(vh * 0.125, 72, 108);
+      const step = clamp(vh * 0.115, 64, 96);
+      if (absDy < deadZone) {
+        return {
+          id: 'normal',
+          short: '1×',
+          label: '全片跟手 1×',
+          mult: 1.0,
+          color: '#ffffff',
+        };
+      }
+      if (absDy < deadZone + step) {
+        return {
+          id: 'half',
+          short: '0.5×',
+          label: '精细 0.5×',
+          mult: 0.5,
+          color: '#64d2ff',
+        };
+      }
+      if (absDy < deadZone + step * 2) {
+        return {
+          id: 'fine',
+          short: '0.25×',
+          label: '超精 0.25×',
+          mult: 0.25,
+          color: '#30d158',
+        };
+      }
+      return {
+        id: 'frame',
+        short: '0.08×',
+        label: '逐帧 0.08×',
+        mult: 0.08,
+        color: '#bf5af2',
+      };
+    }
+
+    // Screen-wide swipe: generous 1x deadzone prevents natural thumb arc from triggering slow tiers!
+    const upThreshold = clamp(vh * 0.12, 68, 102);
+    const downDeadZone = clamp(vh * 0.145, 86, 128);
+    const downStep = clamp(vh * 0.115, 68, 96);
 
     const fastMult = clamp(
-      Math.max(2.5, duration / Math.max(fixedSecondsPerScreen * 2.4, 90)),
-      2.5,
-      8.0
+      duration > 1800 ? 2.8 : 2.2,
+      2.0,
+      3.5
     );
-    if (dy <= -vUnit * 1.0) {
+    if (dy <= -upThreshold) {
       return {
         id: 'fast',
         short: `${fastMult.toFixed(1)}×`,
@@ -165,16 +247,19 @@
         color: '#ff9f0a',
       };
     }
-    if (dy < vUnit * 0.85) {
+    if (dy < downDeadZone) {
+      const mLabel = Math.abs((Number(sensitivityMultiplier) || 1.2) - 1.0) > 0.05
+        ? `自适应 1×`
+        : '标准 1×';
       return {
         id: 'normal',
         short: '1×',
-        label: '标准 1×',
+        label: mLabel,
         mult: 1.0,
         color: '#ffffff',
       };
     }
-    if (dy < vUnit * 2.05) {
+    if (dy < downDeadZone + downStep) {
       return {
         id: 'half',
         short: '0.5×',
@@ -183,28 +268,31 @@
         color: '#64d2ff',
       };
     }
-    if (dy < vUnit * 3.25) {
+    if (dy < downDeadZone + downStep * 2) {
       return {
         id: 'fine',
-        short: '0.2×',
-        label: '超精 0.2×',
-        mult: 0.2,
+        short: '0.25×',
+        label: '超精 0.25×',
+        mult: 0.25,
         color: '#30d158',
       };
     }
     return {
       id: 'frame',
-      short: '0.06×',
-      label: '逐帧 0.06×',
-      mult: 0.06,
+      short: '0.08×',
+      label: '逐帧 0.08×',
+      mult: 0.08,
       color: '#bf5af2',
     };
   }
 
   /**
-   * Real-time Seek Controller:
-   * Avoids Chromium decoder stalls by tracking seek-in-flight state,
-   * using fastSeek during rapid motion, and applying exact currentTime on release.
+   * Real-time Seek Controller v2 (Decode-Present Pipeline):
+   * - Never aborts an active decode/network seek prematurely during fast swiping.
+   * - Waits for `seeked` + compositor paint frame (`requestAnimationFrame`) before
+   *   issuing the next jump, guaranteeing continuous visual frames even at high swipe speeds.
+   * - Dynamically adapts throttle interval based on real measured decode latency,
+   *   buffered state, and finger velocity.
    */
   class RealtimeSeekController {
     constructor(getConfig) {
@@ -213,12 +301,19 @@
       this.range = null;
       this.active = false;
       this.wasPlaying = false;
+      this.wasMuted = false;
+      this.didMute = false;
       this.inFlight = false;
       this.lastDispatchTs = 0;
       this.lastDispatchedTime = -1;
+      this.lastUsedFastSeek = false;
       this.pendingTime = null;
+      this.lastVelocity = 0;
+      this.avgSeekMs = 48;
       this.throttleTimer = null;
       this.watchdogTimer = null;
+      this.probeTimer = null;
+      this.presentRaf = null;
       this._boundOnSeeked = this._onSeeked.bind(this);
     }
 
@@ -231,10 +326,14 @@
       this.range = range;
       this.active = true;
       this.wasPlaying = !video.paused && !video.ended;
+      this.wasMuted = Boolean(video.muted);
+      this.didMute = false;
       this.inFlight = false;
       this.lastDispatchTs = 0;
       this.lastDispatchedTime = video.currentTime;
+      this.lastUsedFastSeek = false;
       this.pendingTime = video.currentTime;
+      this.lastVelocity = 0;
 
       const cfg = this.getConfig();
       if (cfg.pauseWhileScrubbing && this.wasPlaying) {
@@ -244,25 +343,56 @@
           // ignore
         }
       }
+      if (!this.wasMuted) {
+        try {
+          video.muted = true;
+          this.didMute = true;
+        } catch (_) {
+          // ignore
+        }
+      }
 
       video.addEventListener('seeked', this._boundOnSeeked);
       return range;
     }
 
-    scrubTo(targetTime) {
+    _computeEffectiveInterval(targetTime, velocityPxPerSec) {
+      const cfg = this.getConfig();
+      const base = Math.max(24, Number(cfg.minSeekIntervalMs) || 36);
+      const buffered = this.video ? isTimeBuffered(this.video, targetTime) : true;
+      const vel = Math.max(0, Number(velocityPxPerSec) || 0);
+
+      if (buffered) {
+        // Inside buffered memory: stay super crisp, only add gentle coalescing at extreme swipe speeds
+        const velPad = vel > 520 ? clamp((vel - 520) * 0.032, 0, 42) : 0;
+        return Math.round(base + velPad);
+      }
+      // Outside buffered ranges (network HLS/MP4 Range fetch): coalesce rapid skips so HTTP fetches finish and paint!
+      const netBase = Math.max(base, 64);
+      const velPad = vel > 360 ? clamp((vel - 360) * 0.085, 0, 105) : 0;
+      return Math.round(netBase + velPad);
+    }
+
+    scrubTo(targetTime, velocityPxPerSec = 0) {
       if (!this.active || !this.video || !this.range) return;
       const clamped = clamp(targetTime, this.range.min, this.range.max);
       this.pendingTime = clamped;
+      this.lastVelocity = velocityPxPerSec;
 
-      const cfg = this.getConfig();
+      // If a seek is currently decoding, DO NOT cancel/abort it — let it finish painting,
+      // and `_onSeeked` will immediately jump straight to the latest `pendingTime`!
+      if (this.inFlight) return;
+
       const now = performance.now();
       const elapsed = now - this.lastDispatchTs;
-      const minInterval = Math.max(16, cfg.minSeekIntervalMs || 36);
+      const effectiveInterval = this._computeEffectiveInterval(clamped, velocityPxPerSec);
 
-      if (!this.inFlight && elapsed >= minInterval) {
+      if (elapsed >= effectiveInterval) {
         this._dispatch(clamped, false);
-      } else if (!this.throttleTimer) {
-        const delay = this.inFlight ? minInterval : Math.max(4, minInterval - elapsed);
+      } else {
+        // Always refresh timer so stopping a fast swipe still renders promptly
+        clearTimeout(this.throttleTimer);
+        const delay = Math.max(8, effectiveInterval - elapsed);
         this.throttleTimer = setTimeout(() => {
           this.throttleTimer = null;
           if (this.active && !this.inFlight && this.pendingTime !== null) {
@@ -274,20 +404,33 @@
       }
     }
 
+    _clearPendingTimers() {
+      clearTimeout(this.throttleTimer);
+      clearTimeout(this.watchdogTimer);
+      clearTimeout(this.probeTimer);
+      this.throttleTimer = null;
+      this.watchdogTimer = null;
+      this.probeTimer = null;
+      if (this.presentRaf !== null) {
+        cancelAnimationFrame(this.presentRaf);
+        this.presentRaf = null;
+      }
+    }
+
     _dispatch(t, isFinal) {
       if (!this.video) return;
-      clearTimeout(this.throttleTimer);
-      this.throttleTimer = null;
-      clearTimeout(this.watchdogTimer);
+      this._clearPendingTimers();
 
       this.inFlight = true;
       this.lastDispatchTs = performance.now();
       this.lastDispatchedTime = t;
+      this.lastUsedFastSeek = false;
 
       const cfg = this.getConfig();
       try {
         if (!isFinal && cfg.useFastSeek && typeof this.video.fastSeek === 'function') {
           this.video.fastSeek(t);
+          this.lastUsedFastSeek = true;
         } else {
           this.video.currentTime = t;
         }
@@ -300,39 +443,69 @@
         }
       }
 
-      // Watchdog prevents getting stuck if a network segment stalls
-      this.watchdogTimer = setTimeout(() => {
-        this.inFlight = false;
-        if (this.active && this.pendingTime !== null) {
-          if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.04) {
-            this._dispatch(this.pendingTime, false);
-          }
+      // Fast probe: if the browser didn't actually enter seeking (e.g. target was already on current frame),
+      // release cleanly instead of waiting for a `seeked` event that will never fire.
+      this.probeTimer = setTimeout(() => {
+        this.probeTimer = null;
+        if (this.active && this.inFlight && this.video && !this.video.seeking) {
+          this._releaseAfterPaint();
         }
-      }, 320);
+      }, 90);
+
+      // Patient watchdog: never kill healthy in-flight decoding/network seeks at 320ms!
+      // Only intervene if truly stalled well beyond measured decode latency.
+      const watchdogMs = Math.round(clamp(this.avgSeekMs * 4.0, 950, 1800));
+      this.watchdogTimer = setTimeout(() => {
+        this.watchdogTimer = null;
+        if (!this.active || !this.inFlight) return;
+        this.inFlight = false;
+        if (this.pendingTime !== null && Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.08) {
+          this._dispatch(this.pendingTime, false);
+        }
+      }, watchdogMs);
+    }
+
+    _releaseAfterPaint() {
+      if (!this.active) return;
+      clearTimeout(this.watchdogTimer);
+      clearTimeout(this.probeTimer);
+      this.watchdogTimer = null;
+      this.probeTimer = null;
+
+      // Wait one animation frame so the GPU compositor presents the newly decoded frame visibly!
+      if (this.presentRaf !== null) cancelAnimationFrame(this.presentRaf);
+      this.presentRaf = requestAnimationFrame(() => {
+        this.presentRaf = null;
+        this.inFlight = false;
+        if (!this.active || this.pendingTime === null) return;
+
+        const diff = Math.abs(this.pendingTime - this.lastDispatchedTime);
+        if (diff <= 0.025) return;
+
+        const effectiveInterval = this._computeEffectiveInterval(this.pendingTime, this.lastVelocity);
+        const elapsed = performance.now() - this.lastDispatchTs;
+        if (elapsed >= effectiveInterval) {
+          this._dispatch(this.pendingTime, false);
+        } else if (!this.throttleTimer) {
+          this.throttleTimer = setTimeout(() => {
+            this.throttleTimer = null;
+            if (this.active && !this.inFlight && this.pendingTime !== null) {
+              if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.02) {
+                this._dispatch(this.pendingTime, false);
+              }
+            }
+          }, Math.max(8, effectiveInterval - elapsed));
+        }
+      });
     }
 
     _onSeeked() {
-      clearTimeout(this.watchdogTimer);
-      this.watchdogTimer = null;
-      this.inFlight = false;
-
-      if (!this.active || this.pendingTime === null) return;
-      const diff = Math.abs(this.pendingTime - this.lastDispatchedTime);
-      if (diff <= 0.025) return;
-
-      const cfg = this.getConfig();
-      const minInterval = Math.max(16, cfg.minSeekIntervalMs || 36);
-      const elapsed = performance.now() - this.lastDispatchTs;
-      if (elapsed >= minInterval) {
-        this._dispatch(this.pendingTime, false);
-      } else if (!this.throttleTimer) {
-        this.throttleTimer = setTimeout(() => {
-          this.throttleTimer = null;
-          if (this.active && !this.inFlight && this.pendingTime !== null) {
-            this._dispatch(this.pendingTime, false);
-          }
-        }, minInterval - elapsed);
+      if (!this.active) return;
+      if (this.lastDispatchTs > 0) {
+        const dt = clamp(performance.now() - this.lastDispatchTs, 16, 700);
+        this.avgSeekMs = this.avgSeekMs * 0.65 + dt * 0.35;
       }
+      this._releaseAfterPaint();
     }
 
     end(resumePlayback = true) {
@@ -340,11 +513,14 @@
       const video = this.video;
       const finalTime = this.pendingTime;
       const shouldResume = resumePlayback && this.wasPlaying;
+      const shouldRestoreMute = this.didMute;
+      const prevMuted = this.wasMuted;
+      const needExactSeek =
+        finalTime !== null &&
+        Number.isFinite(finalTime) &&
+        (this.lastUsedFastSeek || Math.abs(video.currentTime - finalTime) > 0.035);
 
-      clearTimeout(this.throttleTimer);
-      clearTimeout(this.watchdogTimer);
-      this.throttleTimer = null;
-      this.watchdogTimer = null;
+      this._clearPendingTimers();
       video.removeEventListener('seeked', this._boundOnSeeked);
 
       this.active = false;
@@ -352,25 +528,44 @@
       this.video = null;
       this.range = null;
       this.pendingTime = null;
+      this.didMute = false;
 
-      // Exact frame seek on release
-      if (finalTime !== null && Number.isFinite(finalTime)) {
-        try {
-          video.currentTime = finalTime;
-        } catch (_) {
-          // ignore
+      const finishResume = () => {
+        if (shouldRestoreMute) {
+          try {
+            video.muted = prevMuted;
+          } catch (_) {
+            // ignore
+          }
         }
-      }
-
-      if (shouldResume) {
-        setTimeout(() => {
+        if (shouldResume) {
           try {
             const p = video.play();
             if (p && typeof p.catch === 'function') p.catch(() => {});
           } catch (_) {
             // ignore
           }
-        }, 24);
+        }
+      };
+
+      if (needExactSeek) {
+        let resumed = false;
+        const onceResume = () => {
+          if (resumed) return;
+          resumed = true;
+          video.removeEventListener('seeked', onceResume);
+          clearTimeout(fallbackTimer);
+          finishResume();
+        };
+        const fallbackTimer = setTimeout(onceResume, 140);
+        video.addEventListener('seeked', onceResume, { once: true });
+        try {
+          video.currentTime = finalTime;
+        } catch (_) {
+          onceResume();
+        }
+      } else {
+        finishResume();
       }
     }
   }
@@ -399,16 +594,26 @@
         touchId: null,
         startX: 0,
         startY: 0,
+        startScrollX: 0,
+        startScrollY: 0,
+        downTs: 0,
         anchorX: 0,
         anchorY: 0,
         prevX: 0,
+        prevY: 0,
+        prevTs: 0,
+        velocityPxPerSec: 0,
         startVideoTime: 0,
         virtualTime: 0,
         range: null,
         tierId: 'normal',
         usingRemote: false,
         source: 'screen', // 'screen' | 'bar'
+        barTrackWidth: 0,
+        barActiveEl: null,
+        longPressTimer: null,
       };
+      this._touchLockStyle = null;
 
       // Floating bar drag-move state
       this.barMove = {
@@ -775,7 +980,7 @@
         if (data.type === 'REMOTE_SCRUB_START') {
           this.seekCtrl.begin(v);
         } else if (data.type === 'REMOTE_SCRUB_TO') {
-          this.seekCtrl.scrubTo(data.time);
+          this.seekCtrl.scrubTo(data.time, data.velocity || 0);
         } else if (data.type === 'REMOTE_SCRUB_END') {
           this.seekCtrl.end(true);
         } else if (data.type === 'REMOTE_TOGGLE_PLAY') {
@@ -805,6 +1010,37 @@
     /* ===========================
      * Global Gesture Listeners
      * =========================== */
+    _setScrubTouchLock(active) {
+      try {
+        const root = document.documentElement;
+        if (!root) return;
+        if (active) {
+          if (!this._touchLockStyle) {
+            const st = document.createElement('style');
+            st.id = 'apple-video-scrubber-touch-lock';
+            st.textContent =
+              'html.avs-scrub-lock, html.avs-scrub-lock body, html.avs-scrub-lock video {' +
+              'touch-action:none!important;overscroll-behavior:none!important;' +
+              '-webkit-user-select:none!important;user-select:none!important;}';
+            (document.head || root).appendChild(st);
+            this._touchLockStyle = st;
+          }
+          root.classList.add('avs-scrub-lock');
+        } else {
+          root.classList.remove('avs-scrub-lock');
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+
+    _clearLongPress() {
+      if (this.gesture.longPressTimer) {
+        clearTimeout(this.gesture.longPressTimer);
+        this.gesture.longPressTimer = null;
+      }
+    }
+
     _bindGlobalEvents() {
       // Use capture:true + passive:false so we can intercept horizontal scrub smoothly before sites hijack touch
       window.addEventListener('touchstart', (e) => this._onTouchStart(e), { capture: true, passive: false });
@@ -812,15 +1048,18 @@
       window.addEventListener('touchend', (e) => this._onTouchEnd(e), { capture: true, passive: false });
       window.addEventListener('touchcancel', (e) => this._onTouchEnd(e), { capture: true, passive: false });
 
-      // Optional Desktop Shift+Drag support for easy testing on PC Chrome
+      // Optional Desktop Shift+Drag support + global mouse tracking for bar scrubbing
       window.addEventListener('mousedown', (e) => this._onMouseDown(e), { capture: true });
       window.addEventListener('mousemove', (e) => this._onMouseMove(e), { capture: true });
       window.addEventListener('mouseup', (e) => this._onMouseUp(e), { capture: true });
+      window.addEventListener('blur', () => {
+        if (this.gesture.state === 'SCRUBBING') this._finishScrub();
+      });
 
       // Block site pointer/click handlers from fighting our active scrub or toggling play/pause on release
       const blockDuringScrub = (e) => {
-        if (this._isEventInsideOwnUI(e)) return;
         if (this.gesture.state === 'SCRUBBING') {
+          if (this._isEventInsideOwnUI(e) && this.gesture.source !== 'bar') return;
           if (e.cancelable) e.preventDefault();
           e.stopImmediatePropagation();
         }
@@ -868,9 +1107,28 @@
       if (typeof e.composedPath === 'function') {
         const path = e.composedPath();
         if (!path.includes(this.ui.host)) return false;
-        // Allow horizontal swipe gestures directly on the Apple player video tap canvas
-        if (this.ui.apTapLayer && path[0] === this.ui.apTapLayer) return false;
-        return true;
+        // Allow horizontal swipe gestures anywhere on the Apple player overlay EXCEPT on actual interactive controls/bars/sheets
+        for (let i = 0; i < path.length; i++) {
+          const el = path[i];
+          if (!el || el === this.ui.host || el === this.ui.shadow) break;
+          if (el.nodeType !== 1) continue;
+          const tag = el.tagName;
+          if (tag === 'BUTTON' || tag === 'INPUT' || tag === 'SELECT' || tag === 'OPTION') {
+            return true;
+          }
+          if (
+            el.classList &&
+            (el.classList.contains('fbar') ||
+              el.classList.contains('sheet-backdrop') ||
+              el.classList.contains('ap-pill-group') ||
+              el.classList.contains('ap-track-wrap') ||
+              el.classList.contains('aplayer-bottom'))
+          ) {
+            return true;
+          }
+        }
+        // Blank canvas of Apple overlay (tap layer / chrome whitespace) allows direct screen-wide scrubbing!
+        return false;
       }
       return e.target === this.ui.host;
     }
@@ -882,6 +1140,7 @@
 
       // Multi-touch (pinch-to-zoom etc.) immediately aborts scrubbing
       if (e.touches.length !== 1) {
+        this._clearLongPress();
         if (this.gesture.state === 'SCRUBBING') {
           this._finishScrub();
         } else {
@@ -898,12 +1157,14 @@
 
       if (!video && !useRemote) return;
 
-      if (this.config.swipeScope === 'videoOnly' && !getFullscreenElement()) {
+      const isFs = Boolean(getFullscreenElement());
+      if (this.config.swipeScope === 'videoOnly' && !isFs) {
         if (video && !this._isPointInsideVideo(video, touch.clientX, touch.clientY)) {
           return;
         }
       }
 
+      this._clearLongPress();
       this.activeVideo = video;
       this.gesture.state = 'PENDING';
       this.gesture.pointerType = 'touch';
@@ -911,29 +1172,75 @@
       this.gesture.touchId = touch.identifier;
       this.gesture.startX = touch.clientX;
       this.gesture.startY = touch.clientY;
+      this.gesture.startScrollX = window.scrollX || 0;
+      this.gesture.startScrollY = window.scrollY || 0;
+      this.gesture.downTs = performance.now();
       this.gesture.prevX = touch.clientX;
+      this.gesture.prevY = touch.clientY;
+      this.gesture.prevTs = this.gesture.downTs;
+      this.gesture.velocityPxPerSec = 0;
       this.gesture.usingRemote = useRemote;
+      this.gesture.barTrackWidth = 0;
+      this.gesture.barActiveEl = null;
+
+      // In fullscreen mode, holding a finger for 220ms locks into Apple-style hold-to-scrub anywhere on screen
+      if (isFs) {
+        const startX = touch.clientX;
+        const startY = touch.clientY;
+        this.gesture.longPressTimer = setTimeout(() => {
+          this.gesture.longPressTimer = null;
+          if (this.gesture.state === 'PENDING' && this.gesture.pointerType === 'touch') {
+            this._beginScrub(startX, startY, 'screen');
+          }
+        }, 220);
+      }
     }
 
     _onTouchMove(e) {
       if (this.gesture.pointerType !== 'touch') return;
       if (this.gesture.state !== 'PENDING' && this.gesture.state !== 'SCRUBBING') return;
       if (e.touches.length !== 1) {
+        this._clearLongPress();
         if (this.gesture.state === 'SCRUBBING') this._finishScrub();
         this.gesture.state = 'CANCELLED';
         return;
       }
 
       const touch = this._findTouchById(e.touches, this.gesture.touchId) || e.touches[0];
+      if (!touch) return;
+
       const dx = touch.clientX - this.gesture.startX;
       const dy = touch.clientY - this.gesture.startY;
+      const stepDx = touch.clientX - this.gesture.prevX;
+      const stepDy = touch.clientY - this.gesture.prevY;
 
       if (this.gesture.state === 'PENDING') {
+        const absDx = Math.abs(dx);
+        const absDy = Math.abs(dy);
         const dist = Math.hypot(dx, dy);
-        if (dist < 12) return;
+        const isFs = Boolean(getFullscreenElement());
 
-        // Require clearly horizontal swipe so normal vertical scrolling is never broken
-        if (Math.abs(dx) > Math.abs(dy) * 1.35) {
+        if (dist < (isFs ? 6 : 8)) return;
+        this._clearLongPress();
+
+        const pageScrolled =
+          Math.abs((window.scrollY || 0) - this.gesture.startScrollY) >= 8 ||
+          Math.abs((window.scrollX || 0) - this.gesture.startScrollX) >= 8;
+
+        if (!isFs && pageScrolled) {
+          this.gesture.state = 'CANCELLED';
+          return;
+        }
+
+        // Generous horizontal trigger (45deg tolerance on normal pages, ultra-forgiving in fullscreen),
+        // AND if initial nudge was slightly diagonal without scrolling the page, allow recovery when motion turns horizontal!
+        const directHorizontal = isFs
+          ? absDx >= 6 && absDx >= absDy * 0.65
+          : absDx >= 8 && absDx >= absDy * 0.95;
+        const recoveredHorizontal =
+          !pageScrolled && absDx >= 14 && Math.abs(stepDx) > Math.abs(stepDy) * 1.15;
+
+        if (directHorizontal || recoveredHorizontal) {
           const started = this._beginScrub(touch.clientX, touch.clientY, 'screen');
           if (!started) {
             this.gesture.state = 'CANCELLED';
@@ -941,8 +1248,14 @@
           }
           if (e.cancelable) e.preventDefault();
           e.stopPropagation();
-        } else {
+        } else if (!isFs && absDy >= 44 && absDx < 12) {
+          // Clearly an intentional vertical page scroll
           this.gesture.state = 'CANCELLED';
+          return;
+        } else {
+          // Keep pending while finger hasn't scrolled page yet
+          this.gesture.prevX = touch.clientX;
+          this.gesture.prevY = touch.clientY;
           return;
         }
       }
@@ -950,15 +1263,24 @@
       if (this.gesture.state === 'SCRUBBING') {
         if (e.cancelable) e.preventDefault();
         e.stopPropagation();
-        this._updateScrub(touch.clientX, touch.clientY);
+        this._updateScrub(
+          touch.clientX,
+          touch.clientY,
+          this.gesture.source === 'bar' ? this.gesture.barTrackWidth : null
+        );
       }
     }
 
     _onTouchEnd(e) {
       if (this.gesture.pointerType !== 'touch') return;
+      this._clearLongPress();
       if (this.gesture.state === 'SCRUBBING') {
-        if (e.cancelable) e.preventDefault();
-        e.stopPropagation();
+        // Only finish if our tracked finger was lifted (or touchcancel fired)
+        if (e && e.type === 'touchend' && e.touches && e.touches.length > 0) {
+          if (this._findTouchById(e.touches, this.gesture.touchId)) return;
+        }
+        if (e && e.cancelable) e.preventDefault();
+        if (e) e.stopPropagation();
         this._finishScrub();
       } else {
         this.gesture.state = 'IDLE';
@@ -981,7 +1303,12 @@
       this.gesture.startX = e.clientX;
       this.gesture.startY = e.clientY;
       this.gesture.prevX = e.clientX;
+      this.gesture.prevY = e.clientY;
+      this.gesture.prevTs = performance.now();
+      this.gesture.velocityPxPerSec = 0;
       this.gesture.usingRemote = useRemote;
+      this.gesture.barTrackWidth = 0;
+      this.gesture.barActiveEl = null;
       e.preventDefault();
     }
 
@@ -991,7 +1318,7 @@
 
       const dx = e.clientX - this.gesture.startX;
       if (this.gesture.state === 'PENDING') {
-        if (Math.abs(dx) < 6) return;
+        if (Math.abs(dx) < 5) return;
         const started = this._beginScrub(e.clientX, e.clientY, 'screen');
         if (!started) {
           this.gesture.state = 'IDLE';
@@ -1001,7 +1328,11 @@
 
       if (this.gesture.state === 'SCRUBBING') {
         e.preventDefault();
-        this._updateScrub(e.clientX, e.clientY);
+        this._updateScrub(
+          e.clientX,
+          e.clientY,
+          this.gesture.source === 'bar' ? this.gesture.barTrackWidth : null
+        );
       }
     }
 
@@ -1045,11 +1376,18 @@
         startTime = explicitStartTime !== null ? explicitStartTime : video.currentTime;
       }
 
+      this._clearLongPress();
+      this._setScrubTouchLock(true);
+
+      const now = performance.now();
       this.gesture.state = 'SCRUBBING';
       this.gesture.source = source;
       this.gesture.anchorX = clientX;
       this.gesture.anchorY = clientY;
       this.gesture.prevX = clientX;
+      this.gesture.prevY = clientY;
+      this.gesture.prevTs = now;
+      this.gesture.velocityPxPerSec = 0;
       this.gesture.range = range;
       this.gesture.startVideoTime = clamp(startTime, range.min, range.max);
       this.gesture.virtualTime = this.gesture.startVideoTime;
@@ -1057,10 +1395,15 @@
 
       if (this.config.hapticFeedback) vibrate(8);
       this._wakeFloatingBar();
-      this._renderHUD(this.gesture.virtualTime, 0, range, getPrecisionTier(0, range.duration, this.config.fixedSecondsPerScreen));
+      this._renderHUD(
+        this.gesture.virtualTime,
+        0,
+        range,
+        getPrecisionTier(0, range.duration, source, this.config.sensitivityMultiplier)
+      );
 
       if (explicitStartTime !== null) {
-        this._dispatchTarget(this.gesture.virtualTime);
+        this._dispatchTarget(this.gesture.virtualTime, 0);
       }
       return true;
     }
@@ -1069,43 +1412,50 @@
       const g = this.gesture;
       if (!g.range) return;
 
+      const now = performance.now();
+      const dtMs = clamp(now - (g.prevTs || now), 4, 120);
       const stepDx = clientX - g.prevX;
       g.prevX = clientX;
+      g.prevY = clientY;
+      g.prevTs = now;
+
+      // Smoothed horizontal finger speed (px/sec) for both adaptive seek scheduling & fast-swipe acceleration
+      const instVel = (Math.abs(stepDx) / dtMs) * 1000;
+      g.velocityPxPerSec = g.velocityPxPerSec * 0.55 + instVel * 0.45;
 
       const dy = clientY - g.anchorY;
       const dur = g.range.duration;
       const mode = this.config.sensitivityMode || 'apple';
+      const sensMult = clamp(Number(this.config.sensitivityMultiplier) || 1.2, 0.4, 3.0);
       const fullWidth = Math.max(window.innerWidth, 320);
       // Cap thumb-swipe reference width on wide unfolded/tablet screens (e.g. Samsung Z Fold inner screen)
       // so one-handed thumb travel feels equally responsive folded or unfolded.
-      const thumbRefWidth = clamp(fullWidth, 320, 480);
+      const thumbRefWidth = clamp(fullWidth, 300, 440);
 
       let tier = { id: 'normal', short: '1×', label: '标准 1×', mult: 1.0, color: '#ffffff' };
       let baseSecPerPx = 0;
 
       if (barTrackWidth) {
-        // When dragging on the floating bar: base maps bar width to full duration,
-        // and vertical pull-down enables Apple precision fine-tuning without jumping!
+        // Dragging from the progress bar (and continuing anywhere on screen without lifting!):
+        // Base maps the bar width to 100% of video duration; pulling away vertically enters Apple fine tiers.
         baseSecPerPx = dur / Math.max(barTrackWidth, 120);
         if (mode === 'apple') {
-          tier = getPrecisionTier(dy, dur, this.config.fixedSecondsPerScreen);
-          // On bar direct drag, cap "fast" at 1.0x since 1x already spans the full video
-          if (tier.id === 'fast') {
-            tier = { id: 'normal', short: '1×', label: '全片 1×', mult: 1.0, color: '#ffffff' };
-          }
+          tier = getPrecisionTier(dy, dur, 'bar', sensMult);
+        } else {
+          tier = { id: 'normal', short: '1×', label: '全片 1×', mult: 1.0, color: '#ffffff' };
         }
       } else if (mode === 'proportional') {
-        baseSecPerPx = dur / fullWidth;
-        tier = { id: 'prop', short: '全片', label: '全片比例', mult: 1.0, color: '#ffffff' };
+        baseSecPerPx = (dur / thumbRefWidth) * Math.max(0.8, sensMult);
+        tier = { id: 'prop', short: '全片', label: '全片映射', mult: 1.0, color: '#ffffff' };
       } else if (mode === 'fixed') {
-        const span = Math.min(dur, Math.max(15, this.config.fixedSecondsPerScreen || 90));
+        const span = Math.min(dur, Math.max(15, Number(this.config.fixedSecondsPerScreen) || 180));
         baseSecPerPx = span / thumbRefWidth;
         tier = { id: 'fixed', short: `${Math.round(span)}s`, label: `固定 ${Math.round(span)}s/屏`, mult: 1.0, color: '#ffffff' };
       } else {
-        // Apple Variable Precision mode
-        const baseSpan = Math.min(dur, Math.max(20, this.config.fixedSecondsPerScreen || 90));
+        // Apple Smart Adaptive mode: scales automatically with video duration + generous deadzone + velocity boost
+        const baseSpan = computeAdaptiveBaseSpan(dur, sensMult);
         baseSecPerPx = baseSpan / thumbRefWidth;
-        tier = getPrecisionTier(dy, dur, this.config.fixedSecondsPerScreen || 90);
+        tier = getPrecisionTier(dy, dur, 'screen', sensMult);
       }
 
       if (tier.id !== g.tierId) {
@@ -1113,26 +1463,61 @@
         if (this.config.hapticFeedback) vibrate(12);
       }
 
-      // Incremental accumulation guarantees ZERO jump when switching precision tiers
-      g.virtualTime = clamp(g.virtualTime + stepDx * baseSecPerPx * tier.mult, g.range.min, g.range.max);
+      // Natural fast-swipe boost (only in normal/fast screen swipes, never interferes with fine precision tiers!)
+      let velBoost = 1.0;
+      if (
+        !barTrackWidth &&
+        this.config.fastSwipeBoost !== false &&
+        (tier.id === 'normal' || tier.id === 'fast' || tier.id === 'fixed') &&
+        g.velocityPxPerSec > 420
+      ) {
+        velBoost = 1 + clamp((g.velocityPxPerSec - 420) / 880, 0, 1.25);
+      }
 
-      this._dispatchTarget(g.virtualTime);
+      // Incremental accumulation guarantees ZERO jump when switching precision tiers
+      g.virtualTime = clamp(
+        g.virtualTime + stepDx * baseSecPerPx * tier.mult * velBoost,
+        g.range.min,
+        g.range.max
+      );
+
+      this._dispatchTarget(g.virtualTime, g.velocityPxPerSec);
+
+      const displayTier =
+        velBoost > 1.25 && tier.id === 'normal'
+          ? {
+              id: 'boost',
+              label: `⚡ 快滑 ${velBoost.toFixed(1)}×`,
+              color: '#ff9f0a',
+            }
+          : tier;
 
       const delta = g.virtualTime - g.startVideoTime;
-      this._renderHUD(g.virtualTime, delta, g.range, tier);
+      this._renderHUD(g.virtualTime, delta, g.range, displayTier);
       this._syncFloatingBarMetrics(g.virtualTime, g.range);
     }
 
-    _dispatchTarget(t) {
+    _dispatchTarget(t, velocityPxPerSec = 0) {
       if (this.gesture.usingRemote) {
-        this._sendRemote({ type: 'REMOTE_SCRUB_TO', time: t });
+        this._sendRemote({ type: 'REMOTE_SCRUB_TO', time: t, velocity: velocityPxPerSec });
         if (this.remoteVideoState) this.remoteVideoState.currentTime = t;
       } else {
-        this.seekCtrl.scrubTo(t);
+        this.seekCtrl.scrubTo(t, velocityPxPerSec);
       }
     }
 
     _finishScrub() {
+      this._clearLongPress();
+      this._setScrubTouchLock(false);
+
+      if (this.gesture.barActiveEl) {
+        this.gesture.barActiveEl.classList.remove('scrubbing');
+        if (this.ui && this.gesture.barActiveEl === this.ui.aplayer) {
+          this._showAppleControls(true);
+        }
+        this.gesture.barActiveEl = null;
+      }
+
       if (this.gesture.usingRemote) {
         this._sendRemote({ type: 'REMOTE_SCRUB_END' });
       } else {
@@ -1141,6 +1526,8 @@
       this.gesture.state = 'IDLE';
       this.gesture.touchId = null;
       this.gesture.range = null;
+      this.gesture.barTrackWidth = 0;
+      this.gesture.velocityPxPerSec = 0;
       this.suppressClickUntil = performance.now() + 280;
       this._scheduleHideHUD();
       this._scheduleDimFloatingBar();
@@ -1378,7 +1765,7 @@
         .ftrack-wrap {
           flex: 1;
           min-width: 90px;
-          height: 38px;
+          height: 44px;
           display: flex;
           flex-direction: column;
           justify-content: center;
@@ -1573,6 +1960,9 @@
           pointer-events: auto;
           background: transparent;
           touch-action: pan-y;
+        }
+        .aplayer.fullscreen .aplayer-tap-layer {
+          touch-action: none;
         }
         .aplayer-chrome {
           position: absolute;
@@ -1916,12 +2306,20 @@
               <button class="sheet-toggle" data-key="useFastSeek"></button>
             </div>
             <div class="sheet-row">
-              <div>灵敏度模式</div>
+              <div>灵敏度模式<small>智能模式按视频长度自动提速，长片不再龟速</small></div>
               <select data-select="sensitivityMode">
-                <option value="apple">苹果可变精细度</option>
-                <option value="fixed">固定时长/屏</option>
+                <option value="apple">苹果智能自适应（推荐）</option>
                 <option value="proportional">全片 100% 映射</option>
+                <option value="fixed">固定秒数/屏</option>
               </select>
+            </div>
+            <div class="sheet-row">
+              <div>滑动灵敏度倍率 (<span class="val-sens">1.2</span>×)<small>调高后单指轻滑即可跨越大段进度</small></div>
+              <input type="range" min="50" max="300" step="10" data-range="sensitivityMultiplierPct" style="width:115px" />
+            </div>
+            <div class="sheet-row">
+              <div>⚡ 快滑自动加速<small>快速甩动自动提速，慢滑保持精细</small></div>
+              <button class="sheet-toggle" data-key="fastSwipeBoost"></button>
             </div>
             <div class="sheet-row">
               <div>横滑范围</div>
@@ -1948,8 +2346,8 @@
               <button class="sheet-btn dock-btn" data-dock="right">靠右单手</button>
             </div>
             <div class="sheet-row">
-              <div>标准灵敏度 (<span class="val-sec">90</span>秒/屏)</div>
-              <input type="range" min="20" max="240" step="10" data-range="fixedSecondsPerScreen" style="width:115px" />
+              <div>固定模式秒数 (<span class="val-sec">180</span>秒/屏)</div>
+              <input type="range" min="30" max="600" step="15" data-range="fixedSecondsPerScreen" style="width:115px" />
             </div>
             <button class="sheet-btn reset-pos-btn">重置悬浮进度条位置</button>
           </div>
@@ -2004,6 +2402,7 @@
         sheetClose: shadow.querySelector('.sheet-close'),
         resetPosBtn: shadow.querySelector('.reset-pos-btn'),
         valSec: shadow.querySelector('.val-sec'),
+        valSens: shadow.querySelector('.val-sens'),
         valBarW: shadow.querySelector('.val-barw'),
         valBarS: shadow.querySelector('.val-bars'),
       };
@@ -2146,7 +2545,8 @@
         });
       }
 
-      // 4. Shared Direct Track Scrubber (for Floating Bar Track & Apple Player Track, with pull-down precision!)
+      // 4. Shared Direct Track Scrubber (Apple-style full-screen continuation: once pressed on the bar,
+      // global window capture listeners track the finger anywhere on the entire screen until lifted!)
       const bindTrackScrubber = (trackEl, activeClassEl) => {
         const beginBarScrub = (clientX, clientY, pointerType, touchId = null) => {
           const video = this._findBestVideo();
@@ -2166,25 +2566,11 @@
           this.gesture.pointerType = pointerType;
           this.gesture.touchId = touchId;
           this.gesture.usingRemote = useRemote;
+          this.gesture.barTrackWidth = Math.max(rect.width, 120);
+          this.gesture.barActiveEl = activeClassEl;
           activeClassEl.classList.add('scrubbing');
           this._beginScrub(clientX, clientY, 'bar', initialTarget);
           this._syncFloatingBarMetrics(initialTarget, this.gesture.range);
-        };
-
-        const moveBarScrub = (clientX, clientY) => {
-          if (this.gesture.state !== 'SCRUBBING' || this.gesture.source !== 'bar') return;
-          const rect = trackEl.getBoundingClientRect();
-          this._updateScrub(clientX, clientY, rect.width);
-        };
-
-        const endBarScrub = () => {
-          activeClassEl.classList.remove('scrubbing');
-          if (this.gesture.state === 'SCRUBBING' && this.gesture.source === 'bar') {
-            this._finishScrub();
-          }
-          if (activeClassEl === ui.aplayer) {
-            this._showAppleControls(true);
-          }
         };
 
         trackEl.addEventListener('touchstart', (e) => {
@@ -2195,33 +2581,11 @@
           beginBarScrub(t.clientX, t.clientY, 'touch', t.identifier);
         }, { passive: false });
 
-        trackEl.addEventListener('touchmove', (e) => {
-          if (this.gesture.state !== 'SCRUBBING' || this.gesture.source !== 'bar') return;
-          e.stopPropagation();
-          if (e.cancelable) e.preventDefault();
-          const t = this._findTouchById(e.touches, this.gesture.touchId) || e.touches[0];
-          if (t) moveBarScrub(t.clientX, t.clientY);
-        }, { passive: false });
-
-        trackEl.addEventListener('touchend', (e) => {
-          e.stopPropagation();
-          endBarScrub();
-        });
-        trackEl.addEventListener('touchcancel', () => endBarScrub());
-
         trackEl.addEventListener('mousedown', (e) => {
           if (e.button !== 0) return;
           e.stopPropagation();
           e.preventDefault();
           beginBarScrub(e.clientX, e.clientY, 'mouse');
-          const onMM = (ev) => moveBarScrub(ev.clientX, ev.clientY);
-          const onMU = () => {
-            window.removeEventListener('mousemove', onMM);
-            window.removeEventListener('mouseup', onMU);
-            endBarScrub();
-          };
-          window.addEventListener('mousemove', onMM);
-          window.addEventListener('mouseup', onMU);
         });
       };
 
@@ -2359,6 +2723,8 @@
           const val = Number(rng.value);
           if (key === 'floatingBarScalePct') {
             this.updateConfig({ floatingBarScale: val / 100 }, true);
+          } else if (key === 'sensitivityMultiplierPct') {
+            this.updateConfig({ sensitivityMultiplier: val / 100 }, true);
           } else {
             this.updateConfig({ [key]: val }, true);
           }
@@ -2395,11 +2761,14 @@
         const key = rng.getAttribute('data-range');
         if (key === 'floatingBarScalePct') {
           rng.value = Math.round(clamp(Number(this.config.floatingBarScale || 1), 0.8, 1.35) * 100);
+        } else if (key === 'sensitivityMultiplierPct') {
+          rng.value = Math.round(clamp(Number(this.config.sensitivityMultiplier || 1.2), 0.5, 3.0) * 100);
         } else if (this.config[key] !== undefined) {
           rng.value = this.config[key];
         }
       });
-      if (ui.valSec) ui.valSec.textContent = String(this.config.fixedSecondsPerScreen || 90);
+      if (ui.valSec) ui.valSec.textContent = String(this.config.fixedSecondsPerScreen || 180);
+      if (ui.valSens) ui.valSens.textContent = clamp(Number(this.config.sensitivityMultiplier || 1.2), 0.5, 3.0).toFixed(1);
       if (ui.valBarW) ui.valBarW.textContent = String(this.config.floatingBarWidth || 340);
       if (ui.valBarS) ui.valBarS.textContent = String(Math.round(clamp(Number(this.config.floatingBarScale || 1), 0.8, 1.35) * 100));
     }
@@ -2493,6 +2862,7 @@
       const ap = this.ui.aplayer;
       const wasActive = ap.classList.contains('active');
       ap.classList.add('active');
+      ap.classList.toggle('fullscreen', Boolean(getFullscreenElement()));
       ap.classList.toggle('compact', visH < 215 || visW < 360);
       ap.classList.toggle('wide', visW >= 580 && visH >= 320);
       ap.style.left = `${visLeft}px`;
@@ -2639,7 +3009,10 @@
 
       if (this.config.sensitivityMode === 'apple' && this.config.showPrecisionGuide) {
         this.ui.hudHint.style.display = '';
-        this.ui.hudHint.textContent = this.gesture.source === 'bar' ? '↓下拉进入精细微调' : '↑快进 · ↓精细微调';
+        this.ui.hudHint.textContent =
+          this.gesture.source === 'bar'
+            ? '不松手满屏续滑 · ↑↓远离精细微调'
+            : '不松手满屏续滑 · ↑快进 · ↓精细微调';
       } else {
         this.ui.hudHint.style.display = 'none';
       }

@@ -15,7 +15,9 @@
     floatingBarPos: { xPct: 50, yPct: 86 },
     floatingBarPosWide: { xPct: 76, yPct: 86 },
     sensitivityMode: 'apple',
-    fixedSecondsPerScreen: 90,
+    sensitivityMultiplier: 1.2,
+    fastSwipeBoost: true,
+    fixedSecondsPerScreen: 180,
     pauseWhileScrubbing: true,
     useFastSeek: true,
     minSeekIntervalMs: 36,
@@ -56,6 +58,7 @@
     $('pauseWhileScrubbing').checked = Boolean(config.pauseWhileScrubbing);
     $('useFastSeek').checked = Boolean(config.useFastSeek);
     $('hapticFeedback').checked = Boolean(config.hapticFeedback);
+    $('fastSwipeBoost').checked = config.fastSwipeBoost !== false;
 
     $('playerMode').value = config.playerMode || 'auto';
     $('swipeScope').value = config.swipeScope || 'anywhere';
@@ -69,7 +72,11 @@
     $('floatingBarScale').value = barScalePct;
     $('barScaleValue').textContent = `${barScalePct}%`;
 
-    const sec = Number(config.fixedSecondsPerScreen || 90);
+    const sensMult = Number(config.sensitivityMultiplier || 1.2);
+    $('sensitivityMultiplierPct').value = Math.round(sensMult * 100);
+    $('sensMultValue').textContent = `${sensMult.toFixed(1)}×`;
+
+    const sec = Number(config.fixedSecondsPerScreen || 180);
     $('fixedSecondsPerScreen').value = sec;
     $('secValue').textContent = `${sec} 秒`;
 
@@ -96,6 +103,7 @@
       'pauseWhileScrubbing',
       'useFastSeek',
       'hapticFeedback',
+      'fastSwipeBoost',
     ];
     checkboxes.forEach((id) => {
       $(id).addEventListener('change', (e) => {
@@ -121,6 +129,10 @@
 
     $('floatingBarScale').addEventListener('input', (e) => {
       saveConfig({ floatingBarScale: Number(e.target.value) / 100 });
+    });
+
+    $('sensitivityMultiplierPct').addEventListener('input', (e) => {
+      saveConfig({ sensitivityMultiplier: Number(e.target.value) / 100 });
     });
 
     $('fixedSecondsPerScreen').addEventListener('input', (e) => {

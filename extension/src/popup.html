@@ -123,21 +123,40 @@
       <div class="row">
         <div>
           <div class="label">灵敏度模式</div>
-          <div class="desc">苹果模式：拖动时上下移切档位</div>
+          <div class="desc">智能自适应按视频长度提速，长片不再龟速</div>
         </div>
         <select id="sensitivityMode">
-          <option value="apple">苹果可变精细度</option>
-          <option value="fixed">固定时长/屏</option>
+          <option value="apple">苹果智能自适应（推荐）</option>
           <option value="proportional">全片 100% 映射</option>
+          <option value="fixed">固定秒数/屏</option>
         </select>
       </div>
 
       <div class="row col">
         <div class="row-head">
-          <span class="label">标准灵敏度（划过一屏的秒数）</span>
-          <span class="badge" id="secValue">90 秒</span>
+          <span class="label">滑动灵敏度倍率（越大越快）</span>
+          <span class="badge" id="sensMultValue">1.2×</span>
         </div>
-        <input type="range" id="fixedSecondsPerScreen" min="20" max="240" step="10" />
+        <input type="range" id="sensitivityMultiplierPct" min="50" max="300" step="10" />
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">⚡ 快滑自动加速</div>
+          <div class="desc">快速甩动自动提速，慢滑依然精细准确</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="fastSwipeBoost" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row col">
+        <div class="row-head">
+          <span class="label">固定模式秒数（划过一屏的秒数）</span>
+          <span class="badge" id="secValue">180 秒</span>
+        </div>
+        <input type="range" id="fixedSecondsPerScreen" min="30" max="600" step="15" />
       </div>
 
       <div class="row">
@@ -187,8 +206,8 @@
     </div>
 
     <footer class="tip">
-      <strong>手势提示：</strong>横滑时手指<b>上移</b>=快进，<b>下移</b>=0.5× / 0.2× / 0.06× 逐帧微调。<br/>
-      电脑测试可按住 <code>Shift + 鼠标左键</code> 横拖，或直接拖悬浮条。
+      <strong>苹果级手感提示：</strong>按住进度条或屏幕横滑后，<b>只要不松手，滑到屏幕任何角落都能继续拖</b>。<br/>
+      拖动进度条时手指远离进度条（上移或下移）进 0.5× / 0.25× / 0.08× 精细微调；电脑可按 <code>Shift + 左键</code> 横拖。
     </footer>
   </div>
   <script src="popup.js"></script>
