@@ -95,8 +95,8 @@ $UserscriptHeader = @"
 // ==UserScript==
 // @name         丝滑进度条 · Apple-Style Video Scrubber
 // @namespace    https://local.apple-video-scrubber/
-// @version      1.2.0
-// @description  安卓/桌面浏览器视频进度条增强：120Hz纯GPU零重排渲染、零空等背靠背实时解码、智能高灵敏度与满屏不松手续滑。
+// @version      1.3.0
+// @description  安卓/桌面浏览器视频进度条增强：苹果手摇放映机式实时变速连续播放(0.15×~16×) + 后台预加载帧磁带 + 120Hz纯GPU零重排。
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue

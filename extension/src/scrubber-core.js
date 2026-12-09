@@ -22,6 +22,8 @@
     fastSwipeBoost: true, // 快速甩动自动加速
     fixedSecondsPerScreen: 180, // 固定模式每屏秒数 (30 ~ 600)
     pauseWhileScrubbing: true,
+    livePlaybackScrub: true, // 正向拖动实时变速连续播放 (0.15x ~ 12x 像手摇放映机)
+    preloadFrameTape: true, // 后台预加载+实时缓存帧磁带 (倒拖/大跨度飞甩 120Hz 连续画面)
     useFastSeek: true,
     minSeekIntervalMs: 16,
     hapticFeedback: true,
@@ -315,23 +317,359 @@
   }
 
   /**
-   * Real-time Seek Controller v3 (Zero-Gap Back-to-Back Decode-Present Pipeline):
-   * - Never aborts an active decode/network seek prematurely during fast swiping.
-   * - Waits for `seeked` + 1 compositor paint frame (`requestAnimationFrame`) so every
-   *   decoded frame is visibly presented, then IMMEDIATELY dispatches the latest
-   *   `pendingTime` back-to-back with ZERO artificial sleep inside buffered ranges!
-   * - Mutes before pausing to prevent Android MediaCodec audio flush stalls, promotes
-   *   `preload="auto"` for eager segment caching, and skips redundant final seeks on release.
+   * Compute the exact visible content rectangle of a <video> accounting for object-fit (contain/cover/fill)
+   * so the FrameTape preview canvas aligns pixel-for-pixel with the rendered video frame.
    */
-  class RealtimeSeekController {
+  function computeRenderedVideoRect(video) {
+    if (!video || typeof video.getBoundingClientRect !== 'function') return null;
+    const rect = video.getBoundingClientRect();
+    if (rect.width < 16 || rect.height < 16) return null;
+
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (!vw || !vh) {
+      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+    }
+
+    let fit = 'contain';
+    try {
+      const cs = window.getComputedStyle ? window.getComputedStyle(video) : null;
+      if (cs && cs.objectFit) fit = cs.objectFit;
+    } catch (_) {
+      // ignore
+    }
+
+    if (fit === 'fill' || fit === 'cover') {
+      return { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+    }
+
+    const elemRatio = rect.width / rect.height;
+    const vidRatio = vw / vh;
+    let drawW = rect.width;
+    let drawH = rect.height;
+    if (vidRatio > elemRatio) {
+      drawH = rect.width / vidRatio;
+    } else {
+      drawW = rect.height * vidRatio;
+    }
+    return {
+      left: rect.left + (rect.width - drawW) / 2,
+      top: rect.top + (rect.height - drawH) / 2,
+      width: drawW,
+      height: drawH,
+    };
+  }
+
+  /**
+   * FrameTapeCache (Preloaded + Live Scrub Frame Strip):
+   * - Captures lightweight offscreen canvas frames during normal playback & seeking (works on ALL sites, even MSE blob:).
+   * - For direct HTTP(S) videos (non-blob, non-DRM), silently runs a low-priority background preload scanner
+   *   radiating outward from the current timestamp so even unvisited regions & reverse scrubbing play like live video!
+   * - Automatically disables itself on DRM (EME mediaKeys) streams to guarantee zero black frames.
+   */
+  class FrameTapeCache {
     constructor(getConfig) {
       this.getConfig = getConfig;
+      this.boundVideo = null;
+      this.boundSrc = '';
+      this.frames = []; // Sorted ascending by timestamp: [{ t, canvas }]
+      this.maxFrames = 150;
+      this.captureWidth = 320;
+      this.disabledForVideo = false;
+      this.isCrossOrigin = false;
+      this.lastLiveCaptureTs = 0;
+
+      // Background preloader state (for direct non-blob URLs)
+      this.bgVideo = null;
+      this.bgQueue = [];
+      this.bgBusy = false;
+      this.bgPaused = false;
+      this.bgTimer = null;
+      this.bgActive = false;
+    }
+
+    bindVideo(video) {
+      if (!video) return;
+      const src = video.currentSrc || video.src || '';
+      if (this.boundVideo === video && this.boundSrc === src) return;
+
+      this.reset();
+      this.boundVideo = video;
+      this.boundSrc = src;
+
+      // Never touch DRM-protected videos (EME Widevine/FairPlay)
+      if (video.mediaKeys) {
+        this.disabledForVideo = true;
+        return;
+      }
+
+      const cfg = this.getConfig();
+      if (cfg.preloadFrameTape !== false) {
+        this._maybeStartBackgroundPreload(video, src);
+      }
+    }
+
+    setPaused(paused) {
+      this.bgPaused = Boolean(paused);
+      if (!this.bgPaused && this.bgActive && !this.bgBusy && this.bgQueue.length > 0) {
+        this._scheduleNextBgStep(220);
+      }
+    }
+
+    reset() {
+      this._stopBackgroundPreload();
+      this.frames = [];
+      this.boundVideo = null;
+      this.boundSrc = '';
+      this.disabledForVideo = false;
+      this.isCrossOrigin = false;
+      this.lastLiveCaptureTs = 0;
+    }
+
+    captureFromVideo(video, force = false) {
+      const cfg = this.getConfig();
+      if (cfg.preloadFrameTape === false) return false;
+      if (!video || this.disabledForVideo) return false;
+      if (video.mediaKeys) {
+        this.disabledForVideo = true;
+        return false;
+      }
+      if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) return false;
+
+      const t = video.currentTime;
+      if (!Number.isFinite(t) || t < 0) return false;
+
+      const now = performance.now();
+      if (!force && now - this.lastLiveCaptureTs < 380) return false;
+
+      // Avoid storing near-duplicate timestamps (< 0.35s apart)
+      const nearest = this.findNearest(t);
+      if (!force && nearest && Math.abs(nearest.t - t) < 0.38) return false;
+      if (force && nearest && Math.abs(nearest.t - t) < 0.14) return false;
+
+      const frameCanvas = this._drawOffscreenFrame(video);
+      if (!frameCanvas) return false;
+
+      this.lastLiveCaptureTs = now;
+      this._insertFrame(t, frameCanvas);
+      return true;
+    }
+
+    _drawOffscreenFrame(video) {
+      try {
+        const vw = video.videoWidth || 320;
+        const vh = video.videoHeight || 180;
+        const w = Math.min(this.captureWidth, vw);
+        const h = Math.max(16, Math.round((w * vh) / vw));
+        const c = document.createElement('canvas');
+        c.width = w;
+        c.height = h;
+        const ctx = c.getContext('2d', { alpha: false });
+        if (!ctx) return null;
+        ctx.drawImage(video, 0, 0, w, h);
+
+        // If same-origin readable, quickly verify it isn't a pure-black unready frame
+        if (!this.isCrossOrigin && typeof ctx.getImageData === 'function') {
+          try {
+            const p = ctx.getImageData(Math.floor(w / 2), Math.floor(h / 2), 1, 1).data;
+            const p2 = ctx.getImageData(Math.floor(w / 4), Math.floor(h / 4), 1, 1).data;
+            if (p[0] === 0 && p[1] === 0 && p[2] === 0 && p2[0] === 0 && p2[1] === 0 && p2[2] === 0) {
+              // Could be genuine black scene or uninitialized; sample one more corner before skipping
+              const p3 = ctx.getImageData(Math.floor((w * 3) / 4), Math.floor((h * 3) / 4), 1, 1).data;
+              if (p3[0] === 0 && p3[1] === 0 && p3[2] === 0 && video.currentTime < 0.2) {
+                return null;
+              }
+            }
+          } catch (_) {
+            // Cross-origin tainted canvas: totally fine to display via drawImage!
+            this.isCrossOrigin = true;
+          }
+        }
+        return c;
+      } catch (_) {
+        return null;
+      }
+    }
+
+    _insertFrame(t, canvas) {
+      // Binary search insertion to keep frames sorted by timestamp
+      let lo = 0;
+      let hi = this.frames.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (this.frames[mid].t < t) lo = mid + 1;
+        else hi = mid;
+      }
+      if (lo < this.frames.length && Math.abs(this.frames[lo].t - t) < 0.08) {
+        this.frames[lo].canvas = canvas;
+        return;
+      }
+      this.frames.splice(lo, 0, { t, canvas });
+
+      // If over capacity, evict the interior frame with the smallest neighbor gap to preserve even coverage
+      if (this.frames.length > this.maxFrames) {
+        let minGap = Infinity;
+        let evictIdx = 1;
+        for (let i = 1; i < this.frames.length - 1; i++) {
+          const gap = this.frames[i + 1].t - this.frames[i - 1].t;
+          if (gap < minGap) {
+            minGap = gap;
+            evictIdx = i;
+          }
+        }
+        this.frames.splice(evictIdx, 1);
+      }
+    }
+
+    findNearest(t, maxDistSec = Infinity) {
+      const n = this.frames.length;
+      if (n === 0) return null;
+      let lo = 0;
+      let hi = n - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (this.frames[mid].t < t) lo = mid + 1;
+        else hi = mid;
+      }
+      let best = this.frames[lo];
+      if (lo > 0 && Math.abs(this.frames[lo - 1].t - t) < Math.abs(best.t - t)) {
+        best = this.frames[lo - 1];
+      }
+      return Math.abs(best.t - t) <= maxDistSec ? best : null;
+    }
+
+    _maybeStartBackgroundPreload(video, src) {
+      if (!src || src.startsWith('blob:') || src.startsWith('mediastream:')) return;
+      const range = getVideoRange(video);
+      if (!range || range.duration < 4 || range.duration > 14400) return;
+
+      this._stopBackgroundPreload();
+      try {
+        const bg = document.createElement('video');
+        bg.muted = true;
+        bg.playsInline = true;
+        bg.preload = 'auto';
+        bg.src = src;
+        this.bgVideo = bg;
+        this.bgActive = true;
+
+        const onMeta = () => {
+          bg.removeEventListener('loadedmetadata', onMeta);
+          if (!this.bgActive || this.bgVideo !== bg) return;
+          const dur = Number.isFinite(bg.duration) && bg.duration > 0 ? bg.duration : range.duration;
+          const count = clamp(Math.round(dur / 3), 24, 64);
+          const step = dur / count;
+          const anchor = video.currentTime || 0;
+          const pts = [];
+          for (let i = 0; i < count; i++) {
+            pts.push(clamp(i * step + step * 0.5, 0.2, Math.max(0.2, dur - 0.2)));
+          }
+          // Sort outward from current playback position so nearby frames preload first!
+          pts.sort((a, b) => Math.abs(a - anchor) - Math.abs(b - anchor));
+          this.bgQueue = pts;
+          this._scheduleNextBgStep(1200);
+        };
+
+        const onErr = () => this._stopBackgroundPreload();
+        bg.addEventListener('loadedmetadata', onMeta, { once: true });
+        bg.addEventListener('error', onErr, { once: true });
+      } catch (_) {
+        this._stopBackgroundPreload();
+      }
+    }
+
+    _scheduleNextBgStep(delayMs = 180) {
+      clearTimeout(this.bgTimer);
+      if (!this.bgActive || this.bgPaused || !this.bgVideo || this.bgQueue.length === 0) return;
+      this.bgTimer = setTimeout(() => this._runBgStep(), delayMs);
+    }
+
+    _runBgStep() {
+      if (!this.bgActive || this.bgPaused || this.bgBusy || !this.bgVideo) return;
+      if (this.bgQueue.length === 0) {
+        this._stopBackgroundPreload();
+        return;
+      }
+      const nextT = this.bgQueue.shift();
+      // Skip if live playback already cached a frame very close to this timestamp
+      if (this.findNearest(nextT, 0.5)) {
+        this._scheduleNextBgStep(20);
+        return;
+      }
+
+      this.bgBusy = true;
+      const bg = this.bgVideo;
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timeout);
+        bg.removeEventListener('seeked', onSeeked);
+        if (ok && this.bgActive && this.bgVideo === bg) {
+          const c = this._drawOffscreenFrame(bg);
+          if (c) this._insertFrame(nextT, c);
+        }
+        this.bgBusy = false;
+        if (this.bgActive && !this.bgPaused) {
+          this._scheduleNextBgStep(160);
+        }
+      };
+      const onSeeked = () => finish(true);
+      const timeout = setTimeout(() => finish(false), 1800);
+      bg.addEventListener('seeked', onSeeked, { once: true });
+      try {
+        if (typeof bg.fastSeek === 'function') bg.fastSeek(nextT);
+        else bg.currentTime = nextT;
+      } catch (_) {
+        finish(false);
+      }
+    }
+
+    _stopBackgroundPreload() {
+      clearTimeout(this.bgTimer);
+      this.bgTimer = null;
+      this.bgActive = false;
+      this.bgBusy = false;
+      this.bgQueue = [];
+      if (this.bgVideo) {
+        try {
+          this.bgVideo.pause();
+          this.bgVideo.removeAttribute('src');
+          this.bgVideo.load();
+        } catch (_) {
+          // ignore
+        }
+        this.bgVideo = null;
+      }
+    }
+  }
+
+  /**
+   * Real-time Seek Controller v4 (Apple Live-Playback Shuttle + Preloaded Frame Tape + Zero-Gap Seek):
+   * - Forward smooth/medium scrubbing (0.15x ~ 12x inside buffer): drives the REAL hardware decoder
+   *   in continuous muted playback via a 60~120Hz PD playbackRate servo! Drag slower -> plays slower;
+   *   drag faster -> plays faster — true video motion instead of discrete image jumps!
+   * - Reverse scrubbing / large jumps / unbuffered skips: seamlessly displays cached/preloaded frames
+   *   from FrameTapeCache at 60~120fps while the zero-gap seek pipeline catches up the native HD video.
+   * - Restores exact original playbackRate, muted state, and play/pause state on release.
+   */
+  class RealtimeSeekController {
+    constructor(getConfig, callbacks = {}) {
+      this.getConfig = getConfig;
+      this.onFrameDecoded = typeof callbacks.onFrameDecoded === 'function' ? callbacks.onFrameDecoded : () => {};
+      this.onTapePreview = typeof callbacks.onTapePreview === 'function' ? callbacks.onTapePreview : () => {};
+      this.onHideTape = typeof callbacks.onHideTape === 'function' ? callbacks.onHideTape : () => {};
+      this.onLiveRateChange = typeof callbacks.onLiveRateChange === 'function' ? callbacks.onLiveRateChange : () => {};
+
       this.video = null;
       this.range = null;
       this.active = false;
       this.wasPlaying = false;
       this.wasMuted = false;
+      this.wasPlaybackRate = 1;
       this.didMute = false;
+
+      // Zero-gap seek pipeline state
       this.inFlight = false;
       this.lastDispatchTs = 0;
       this.lastDispatchedTime = -1;
@@ -345,6 +683,18 @@
       this.probeTimer = null;
       this.presentRaf = null;
       this._boundOnSeeked = this._onSeeked.bind(this);
+
+      // Live Playback Shuttle (PD speed servo) state
+      this.shuttleMode = false;
+      this.shuttleDisabledForSession = false;
+      this.shuttleRaf = null;
+      this.shuttleStartCheckTs = 0;
+      this.shuttleStartCheckTime = 0;
+      this.currentLiveRate = 0;
+      this.fingerRateSecPerSec = 0;
+      this.lastTargetTs = 0;
+      this.lastTargetTime = 0;
+      this.lastAppliedRate = 1;
     }
 
     begin(video) {
@@ -357,6 +707,7 @@
       this.active = true;
       this.wasPlaying = !video.paused && !video.ended;
       this.wasMuted = Boolean(video.muted);
+      this.wasPlaybackRate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
       this.didMute = false;
       this.inFlight = false;
       this.lastDispatchTs = 0;
@@ -366,7 +717,18 @@
       this.lastVelocity = 0;
       this.lastIsFine = false;
 
-      // Mute BEFORE pause so mobile audio decoders don't stall/click on flush
+      this.shuttleMode = false;
+      this.shuttleDisabledForSession = false;
+      this.currentLiveRate = 0;
+      this.fingerRateSecPerSec = 0;
+      this.lastTargetTs = performance.now();
+      this.lastTargetTime = video.currentTime;
+      this.lastAppliedRate = this.wasPlaybackRate;
+
+      // Capture the starting frame immediately so reversing back to origin is instant
+      this.onFrameDecoded(video, true);
+
+      // Mute BEFORE changing playback state so mobile audio decoders never stall/click
       if (!this.wasMuted) {
         try {
           video.muted = true;
@@ -377,7 +739,14 @@
       }
 
       const cfg = this.getConfig();
-      if (cfg.pauseWhileScrubbing && this.wasPlaying) {
+      if (cfg.pauseWhileScrubbing && this.wasPlaying && cfg.livePlaybackScrub === false) {
+        try {
+          video.pause();
+        } catch (_) {
+          // ignore
+        }
+      } else if (cfg.pauseWhileScrubbing && this.wasPlaying) {
+        // Pause initially until finger moves forward into Live Shuttle
         try {
           video.pause();
         } catch (_) {
@@ -385,7 +754,6 @@
         }
       }
 
-      // Hint browser to aggressively buffer around the scrubbed region
       try {
         if (video.preload === 'none' || video.preload === 'metadata') {
           video.preload = 'auto';
@@ -395,7 +763,162 @@
       }
 
       video.addEventListener('seeked', this._boundOnSeeked);
+      this._startShuttleServo();
       return range;
+    }
+
+    _startShuttleServo() {
+      if (this.shuttleRaf !== null) cancelAnimationFrame(this.shuttleRaf);
+      const tick = () => {
+        if (!this.active || !this.video || !this.range) {
+          this.shuttleRaf = null;
+          return;
+        }
+        this._stepShuttleServo();
+        this.shuttleRaf = requestAnimationFrame(tick);
+      };
+      this.shuttleRaf = requestAnimationFrame(tick);
+    }
+
+    _stopShuttlePlayback() {
+      if (!this.shuttleMode) return;
+      this.shuttleMode = false;
+      this.currentLiveRate = 0;
+      this.onLiveRateChange(0);
+      if (this.video) {
+        try {
+          if (!this.video.paused) this.video.pause();
+        } catch (_) {
+          // ignore
+        }
+      }
+    }
+
+    _stepShuttleServo() {
+      const cfg = this.getConfig();
+      const video = this.video;
+      const target = this.pendingTime;
+      if (!video || target === null) return;
+
+      const now = performance.now();
+      // Decay finger rate smoothly toward 0 when finger holds still
+      const idleSinceMoveMs = now - this.lastTargetTs;
+      if (idleSinceMoveMs > 38) {
+        this.fingerRateSecPerSec *= 0.55;
+        if (Math.abs(this.fingerRateSecPerSec) < 0.04) this.fingerRateSecPerSec = 0;
+      }
+
+      const actual = video.currentTime;
+      const err = target - actual; // positive = target is AHEAD of current video frame
+
+      const allowShuttle =
+        cfg.livePlaybackScrub !== false &&
+        !this.shuttleDisabledForSession &&
+        !this.inFlight &&
+        !video.seeking;
+
+      // Forward continuous playback window: target is 0.035s..12.0s ahead, buffered, and not dragging backward
+      const inForwardShuttleWindow =
+        allowShuttle &&
+        err > 0.035 &&
+        err < 12.0 &&
+        this.fingerRateSecPerSec >= -0.25 &&
+        isTimeBuffered(video, target) &&
+        isTimeBuffered(video, Math.min(this.range.max, actual + 0.5));
+
+      if (inForwardShuttleWindow) {
+        // Zero-overshoot PD speed servo:
+        // - Feedforward follows finger speed (drag slower -> plays slower; drag faster -> plays faster)
+        // - Safe braking envelope (`err / 0.045`) guarantees smooth deceleration with ZERO overshoot!
+        const activeFeedforward = idleSinceMoveMs < 90 ? Math.max(this.fingerRateSecPerSec, 0) : 0;
+        const rawRate = activeFeedforward * 0.85 + err * 4.2;
+        const brakingCap = Math.max(0.25, err / 0.045 + activeFeedforward * 0.35);
+        const desiredRate = clamp(Math.min(rawRate, brakingCap), 0.15, 16.0);
+        this.onHideTape();
+
+        if (!this.shuttleMode) {
+          this.shuttleMode = true;
+          this.shuttleStartCheckTs = now;
+          this.shuttleStartCheckTime = actual;
+          this._clearPendingTimers();
+        } else if (now - this.shuttleStartCheckTs > 260) {
+          // Self-healing health check: if site blocked play() or decoder stalled, gracefully fall back to seek
+          if (Math.abs(actual - this.shuttleStartCheckTime) < 0.015 && err > 0.25) {
+            this._stopShuttlePlayback();
+            this.shuttleDisabledForSession = true;
+            this._dispatch(target, false);
+            return;
+          }
+          this.shuttleStartCheckTs = now;
+          this.shuttleStartCheckTime = actual;
+        }
+
+        if (Math.abs(desiredRate - this.lastAppliedRate) > 0.06) {
+          try {
+            video.playbackRate = desiredRate;
+            this.lastAppliedRate = desiredRate;
+          } catch (_) {
+            try {
+              const capped = clamp(desiredRate, 0.25, 4.0);
+              video.playbackRate = capped;
+              this.lastAppliedRate = capped;
+            } catch (__) {
+              this._stopShuttlePlayback();
+              this.shuttleDisabledForSession = true;
+              return;
+            }
+          }
+        }
+
+        if (video.paused && !video.ended) {
+          try {
+            const p = video.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+          } catch (_) {
+            this._stopShuttlePlayback();
+            this.shuttleDisabledForSession = true;
+            return;
+          }
+        }
+
+        this.currentLiveRate = this.lastAppliedRate;
+        this.onLiveRateChange(this.currentLiveRate);
+        this.onFrameDecoded(video, false);
+        return;
+      }
+
+      // Hysteresis braking deadzone: if video slightly caught up or nudged <= 0.18s past target while
+      // NOT actively reversing, simply pause and wait for finger rather than firing a jarring reverse seek!
+      if (this.shuttleMode && err >= -0.18 && err <= 0.045 && this.fingerRateSecPerSec >= -0.15) {
+        this._stopShuttlePlayback();
+        this.onFrameDecoded(video, false);
+        return;
+      }
+
+      // If already paused inside tiny tolerance band while not reversing, stay steady with zero seeks
+      if (!this.inFlight && !video.seeking && err >= -0.16 && err <= 0.045 && this.fingerRateSecPerSec >= -0.15) {
+        this.onHideTape();
+        return;
+      }
+
+      // Otherwise (reversing, huge jump > 8s, or unbuffered): exit shuttle mode and let Tape + Zero-Gap Seek take over!
+      if (this.shuttleMode) {
+        this._stopShuttlePlayback();
+      }
+
+      // If main video is still catching up to target, show preloaded/cached FrameTape seamlessly!
+      if (Math.abs(err) > 0.14 || video.seeking || this.inFlight) {
+        const shownTape = this.onTapePreview(video, target);
+        // Kick seek if not already in flight and far from target
+        if (!this.inFlight && !this.throttleTimer && Math.abs(target - this.lastDispatchedTime) > 0.03) {
+          this._scheduleSeek(target, this.lastVelocity, this.lastIsFine);
+        }
+        if (!shownTape && !video.seeking && Math.abs(err) <= 0.14) {
+          this.onHideTape();
+        }
+      } else {
+        this.onHideTape();
+      }
     }
 
     _computeEffectiveInterval(targetTime, velocityPxPerSec) {
@@ -405,10 +928,8 @@
       const vel = Math.max(0, Number(velocityPxPerSec) || 0);
 
       if (buffered) {
-        // Inside buffered ranges: run at full hardware decode speed (zero artificial lag!)
         return base;
       }
-      // Unbuffered network Range: keep coalescing tight (36~76ms) so frames refresh ~3x faster without flooding HTTP
       const netBase = Math.max(base, 36);
       const velPad = vel > 550 ? clamp((vel - 550) * 0.045, 0, 40) : 0;
       return Math.round(netBase + velPad);
@@ -416,7 +937,6 @@
 
     _quantizeTarget(t, velocityPxPerSec, isFine) {
       if (isFine || !this.range || this.range.duration <= 30) return t;
-      // On Chromium without fastSeek, light quantization during ultra-fast sweeps reduces wasted B-frame work
       const hasFastSeek = this.video && typeof this.video.fastSeek === 'function';
       if (!hasFastSeek && velocityPxPerSec > 680) {
         const step = velocityPxPerSec > 1300 ? 0.5 : 0.25;
@@ -428,14 +948,52 @@
     scrubTo(targetTime, velocityPxPerSec = 0, isFine = false) {
       if (!this.active || !this.video || !this.range) return;
       const clamped = clamp(targetTime, this.range.min, this.range.max);
+      const now = performance.now();
+      const dtSec = clamp((now - this.lastTargetTs) / 1000, 0.004, 0.15);
+      const instRate = (clamped - this.lastTargetTime) / dtSec;
+      this.fingerRateSecPerSec = this.fingerRateSecPerSec * 0.5 + instRate * 0.5;
+      this.lastTargetTs = now;
+      this.lastTargetTime = clamped;
+
       this.pendingTime = clamped;
       this.lastVelocity = velocityPxPerSec;
       this.lastIsFine = Boolean(isFine);
 
-      // Never cancel/abort an active hardware decode — let it finish painting,
-      // then `_releaseAfterPaint` will immediately jump back-to-back to the latest `pendingTime`!
-      if (this.inFlight) return;
+      const cfg = this.getConfig();
+      const actual = this.video.currentTime;
+      const err = clamped - actual;
 
+      // If cleanly inside Live Playback Shuttle window (or within zero-overshoot braking deadzone while not reversing),
+      // let the continuous playback servo handle it with ZERO discrete seeks!
+      if (
+        cfg.livePlaybackScrub !== false &&
+        !this.shuttleDisabledForSession &&
+        !this.inFlight &&
+        !this.video.seeking &&
+        err >= -0.16 &&
+        err < 12.0 &&
+        this.fingerRateSecPerSec >= -0.15 &&
+        isTimeBuffered(this.video, clamped) &&
+        isTimeBuffered(this.video, Math.min(this.range.max, actual + 0.5))
+      ) {
+        return;
+      }
+
+      // Exiting shuttle (reversing, jumping > 8s, or entering unbuffered region):
+      if (this.shuttleMode) {
+        this._stopShuttlePlayback();
+      }
+
+      // Immediately paint cached/preloaded frame at 120Hz while hardware seek catches up in background
+      if (Math.abs(err) > 0.1) {
+        this.onTapePreview(this.video, clamped);
+      }
+
+      if (this.inFlight) return;
+      this._scheduleSeek(clamped, velocityPxPerSec, isFine);
+    }
+
+    _scheduleSeek(clamped, velocityPxPerSec, isFine) {
       const now = performance.now();
       const elapsed = now - this.lastDispatchTs;
       const effectiveInterval = this._computeEffectiveInterval(clamped, velocityPxPerSec);
@@ -446,7 +1004,7 @@
         const delay = Math.max(4, effectiveInterval - elapsed);
         this.throttleTimer = setTimeout(() => {
           this.throttleTimer = null;
-          if (this.active && !this.inFlight && this.pendingTime !== null) {
+          if (this.active && !this.inFlight && !this.shuttleMode && this.pendingTime !== null) {
             if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.015) {
               this._dispatch(
                 this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine),
@@ -474,6 +1032,7 @@
     _dispatch(t, isFinal) {
       if (!this.video) return;
       this._clearPendingTimers();
+      if (this.shuttleMode) this._stopShuttlePlayback();
 
       this.inFlight = true;
       this.lastDispatchTs = performance.now();
@@ -497,8 +1056,6 @@
         }
       }
 
-      // Fast probe: if the browser didn't actually enter seeking (e.g. target was already on current frame),
-      // release cleanly instead of waiting for a `seeked` event that will never fire.
       this.probeTimer = setTimeout(() => {
         this.probeTimer = null;
         if (this.active && this.inFlight && this.video && !this.video.seeking) {
@@ -506,7 +1063,6 @@
         }
       }, 72);
 
-      // Patient watchdog: never kill healthy in-flight decoding/network seeks!
       const watchdogMs = Math.round(clamp(this.avgSeekMs * 3.8, 880, 1600));
       this.watchdogTimer = setTimeout(() => {
         this.watchdogTimer = null;
@@ -528,16 +1084,39 @@
       this.watchdogTimer = null;
       this.probeTimer = null;
 
-      // Wait exactly 1 compositor frame so the newly decoded video frame is visibly presented on screen,
-      // then IMMEDIATELY fire the next seek back-to-back!
+      if (this.video) {
+        // Store this freshly decoded frame into FrameTape for future instant scrubbing
+        this.onFrameDecoded(this.video, false);
+        // If native HD video caught up to finger, seamlessly hide the low-res tape canvas!
+        if (this.pendingTime !== null && Math.abs(this.video.currentTime - this.pendingTime) <= 0.16) {
+          this.onHideTape();
+        }
+      }
+
       if (this.presentRaf !== null) cancelAnimationFrame(this.presentRaf);
       this.presentRaf = requestAnimationFrame(() => {
         this.presentRaf = null;
         this.inFlight = false;
-        if (!this.active || this.pendingTime === null) return;
+        if (!this.active || this.pendingTime === null || this.shuttleMode) return;
 
         const diff = Math.abs(this.pendingTime - this.lastDispatchedTime);
         if (diff <= 0.018) return;
+
+        // If user is now moving smoothly forward in buffer, let Live Playback Shuttle take over seamlessly!
+        const cfg = this.getConfig();
+        const actual = this.video ? this.video.currentTime : this.lastDispatchedTime;
+        const err = this.pendingTime - actual;
+        if (
+          cfg.livePlaybackScrub !== false &&
+          !this.shuttleDisabledForSession &&
+          err > 0.04 &&
+          err < 12.0 &&
+          this.fingerRateSecPerSec >= 0.05 &&
+          this.video &&
+          isTimeBuffered(this.video, this.pendingTime)
+        ) {
+          return;
+        }
 
         const target = this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine);
         const effectiveInterval = this._computeEffectiveInterval(target, this.lastVelocity);
@@ -547,7 +1126,7 @@
         } else if (!this.throttleTimer) {
           this.throttleTimer = setTimeout(() => {
             this.throttleTimer = null;
-            if (this.active && !this.inFlight && this.pendingTime !== null) {
+            if (this.active && !this.inFlight && !this.shuttleMode && this.pendingTime !== null) {
               if (Math.abs(this.pendingTime - this.lastDispatchedTime) > 0.018) {
                 this._dispatch(
                   this._quantizeTarget(this.pendingTime, this.lastVelocity, this.lastIsFine),
@@ -576,16 +1155,39 @@
       const shouldResume = resumePlayback && this.wasPlaying;
       const shouldRestoreMute = this.didMute;
       const prevMuted = this.wasMuted;
+      const prevRate = this.wasPlaybackRate;
+      const wasShuttle = this.shuttleMode;
+
+      if (this.shuttleRaf !== null) {
+        cancelAnimationFrame(this.shuttleRaf);
+        this.shuttleRaf = null;
+      }
+      this._clearPendingTimers();
+      video.removeEventListener('seeked', this._boundOnSeeked);
+      this.onHideTape();
+      this.onLiveRateChange(0);
+
+      // Pause shuttle if user wasn't playing originally, and restore original playbackRate immediately
+      if (wasShuttle && !shouldResume) {
+        try {
+          video.pause();
+        } catch (_) {}
+      }
+      try {
+        if (Math.abs((video.playbackRate || 1) - prevRate) > 0.005) {
+          video.playbackRate = prevRate;
+        }
+      } catch (_) {}
+
       const needExactSeek =
         finalTime !== null &&
         Number.isFinite(finalTime) &&
-        (this.lastUsedFastSeek || Math.abs(video.currentTime - finalTime) > 0.04);
-
-      this._clearPendingTimers();
-      video.removeEventListener('seeked', this._boundOnSeeked);
+        (this.lastUsedFastSeek || Math.abs(video.currentTime - finalTime) > 0.05);
 
       this.active = false;
       this.inFlight = false;
+      this.shuttleMode = false;
+      this.currentLiveRate = 0;
       this.video = null;
       this.range = null;
       this.pendingTime = null;
@@ -594,8 +1196,10 @@
       const finishResume = () => {
         if (shouldResume) {
           try {
-            const p = video.play();
-            if (p && typeof p.catch === 'function') p.catch(() => {});
+            if (video.paused) {
+              const p = video.play();
+              if (p && typeof p.catch === 'function') p.catch(() => {});
+            }
           } catch (_) {
             // ignore
           }
@@ -646,7 +1250,20 @@
       this.remoteVideoState = null; // Used by top frame when video lives inside a child iframe
       this.remoteFrameSource = null;
 
-      this.seekCtrl = new RealtimeSeekController(() => this.config);
+      this.frameTape = new FrameTapeCache(() => this.config);
+      this._tapeLastFrame = null;
+      this._tapeRectCached = null;
+      this._tapeVisible = false;
+      this._liveRate = 0;
+
+      this.seekCtrl = new RealtimeSeekController(() => this.config, {
+        onFrameDecoded: (v, force) => this.frameTape.captureFromVideo(v, force),
+        onTapePreview: (v, t) => this._paintTapePreview(v, t),
+        onHideTape: () => this._hideTapePreview(),
+        onLiveRateChange: (rate) => {
+          this._liveRate = rate;
+        },
+      });
 
       // Gesture state machine
       this.gesture = {
@@ -969,6 +1586,13 @@
 
         const v = this._findBestVideo(null, null, true);
         this.activeVideo = v;
+
+        if (v) {
+          this.frameTape.bindVideo(v);
+          if (!v.paused && !v.seeking) {
+            this.frameTape.captureFromVideo(v, false);
+          }
+        }
 
         if (!this.isTopFrame && v) {
           const range = getVideoRange(v);
@@ -1458,6 +2082,68 @@
       return null;
     }
 
+    _paintTapePreview(video, targetTime) {
+      if (!this.ui || !this.ui.tapeCanvas || !video || !this.gesture.range) return false;
+      if (this.config.preloadFrameTape === false) return false;
+
+      const dur = this.gesture.range.duration || 60;
+      // Allow wider lookup window during long-video fast jumps so preloaded strip bridges seamlessly
+      const maxDist = clamp(dur * 0.045, 2.5, 35);
+      const frame = this.frameTape.findNearest(targetTime, maxDist);
+      if (!frame || !frame.canvas) return false;
+
+      // Only show tape if the cached frame is strictly closer to targetTime than the main video already is!
+      // (Prevents covering HD video with a stale origin thumbnail when scrubbing into an uncached region.)
+      const videoDist = Math.abs((video.currentTime || 0) - targetTime);
+      const frameDist = Math.abs(frame.t - targetTime);
+      if (frameDist >= videoDist - 0.15 || (!video.seeking && videoDist <= 0.16)) {
+        this._hideTapePreview();
+        return false;
+      }
+
+      const rect = this._tapeRectCached || computeRenderedVideoRect(video);
+      if (!rect || rect.width < 40 || rect.height < 40) return false;
+      this._tapeRectCached = rect;
+
+      const c = this.ui.tapeCanvas;
+      if (!this._tapeVisible) {
+        c.style.left = `${rect.left.toFixed(1)}px`;
+        c.style.top = `${rect.top.toFixed(1)}px`;
+        c.style.width = `${rect.width.toFixed(1)}px`;
+        c.style.height = `${rect.height.toFixed(1)}px`;
+        c.width = frame.canvas.width;
+        c.height = frame.canvas.height;
+        c.classList.add('visible');
+        this._tapeVisible = true;
+        this._tapeLastFrame = null;
+      }
+
+      if (this._tapeLastFrame !== frame) {
+        this._tapeLastFrame = frame;
+        if (c.width !== frame.canvas.width || c.height !== frame.canvas.height) {
+          c.width = frame.canvas.width;
+          c.height = frame.canvas.height;
+        }
+        try {
+          const ctx = this.ui.tapeCtx;
+          if (ctx) ctx.drawImage(frame.canvas, 0, 0, c.width, c.height);
+        } catch (_) {
+          this._hideTapePreview();
+          return false;
+        }
+      }
+      return true;
+    }
+
+    _hideTapePreview() {
+      if (!this._tapeVisible) return;
+      this._tapeVisible = false;
+      this._tapeLastFrame = null;
+      if (this.ui && this.ui.tapeCanvas) {
+        this.ui.tapeCanvas.classList.remove('visible');
+      }
+    }
+
     _setPerfScrubMode(active) {
       if (!this.ui) return;
       clearTimeout(this._perfScrubTimer);
@@ -1522,6 +2208,9 @@
       this._clearLongPress();
       this._setScrubTouchLock(true);
       this._setPerfScrubMode(true);
+      this.frameTape.setPaused(true);
+      this._tapeRectCached = this.activeVideo ? computeRenderedVideoRect(this.activeVideo) : null;
+      this._liveRate = 0;
 
       const now = performance.now();
       this.gesture.state = 'SCRUBBING';
@@ -1625,14 +2314,27 @@
       const isFineTier = tier.id === 'half' || tier.id === 'fine' || tier.id === 'frame';
       this._dispatchTarget(g.virtualTime, g.velocityPxPerSec, isFineTier);
 
-      const displayTier =
-        velBoost > 1.25 && tier.id === 'normal'
-          ? {
-              id: 'boost',
-              label: `⚡ 快滑 ${velBoost.toFixed(1)}×`,
-              color: '#ff9f0a',
-            }
-          : tier;
+      let displayTier = tier;
+      if (this._liveRate > 0.05 && tier.id === 'normal') {
+        const r = this._liveRate;
+        displayTier = {
+          id: 'live',
+          label: r < 0.85 ? `🎬 慢放 ${r.toFixed(1)}×` : r >= 4.0 ? `🎬 疾速 ${r.toFixed(1)}×` : `🎬 实时 ${r.toFixed(1)}×`,
+          color: r < 0.85 ? '#64d2ff' : r >= 4.0 ? '#ff9f0a' : '#30d158',
+        };
+      } else if (this._tapeVisible && tier.id === 'normal') {
+        displayTier = {
+          id: 'tape',
+          label: '🎞 预载磁带流',
+          color: '#64d2ff',
+        };
+      } else if (velBoost > 1.25 && tier.id === 'normal') {
+        displayTier = {
+          id: 'boost',
+          label: `⚡ 快滑 ${velBoost.toFixed(1)}×`,
+          color: '#ff9f0a',
+        };
+      }
 
       const delta = g.virtualTime - g.startVideoTime;
       // Coalesce high-frequency 120Hz/240Hz touchmove DOM updates into 1 clean GPU compositor frame!
@@ -1652,6 +2354,10 @@
       this._clearLongPress();
       this._setScrubTouchLock(false);
       this._setPerfScrubMode(false);
+      this._hideTapePreview();
+      this._tapeRectCached = null;
+      this._liveRate = 0;
+      this.frameTape.setPaused(false);
 
       if (this._scrubUIRaf !== null) {
         cancelAnimationFrame(this._scrubUIRaf);
@@ -1713,9 +2419,26 @@
         }
         * { box-sizing: border-box; }
 
+        /* ===== Instant Preloaded FrameTape Preview Layer ===== */
+        .tape-preview {
+          position: fixed;
+          left: 0;
+          top: 0;
+          width: 0;
+          height: 0;
+          pointer-events: none;
+          display: none;
+          z-index: 1;
+          background: #000;
+        }
+        .tape-preview.visible {
+          display: block;
+        }
+
         /* ===== Apple-style Glassmorphic HUD ===== */
         .hud {
           position: fixed;
+          z-index: 5;
           top: 10%;
           left: 50%;
           transform: translate(-50%, -8px) scale(0.95);
@@ -1827,6 +2550,7 @@
         /* ===== Floating Scrub Bar ===== */
         .fbar {
           position: fixed;
+          z-index: 6;
           left: 50%;
           top: 86%;
           transform: translate(-50%, -50%);
@@ -1997,6 +2721,7 @@
         /* ===== Quick In-Page Settings Sheet ===== */
         .sheet-backdrop {
           position: fixed;
+          z-index: 10;
           inset: 0;
           background: rgba(0, 0, 0, 0.45);
           pointer-events: auto;
@@ -2112,6 +2837,7 @@
         /* ===== Apple-Style Native Player Takeover Overlay ===== */
         .aplayer {
           position: fixed;
+          z-index: 3;
           left: 0;
           top: 0;
           width: 0;
@@ -2387,6 +3113,8 @@
 
       const container = document.createElement('div');
       container.innerHTML = `
+        <canvas class="tape-preview" part="tape-preview"></canvas>
+
         <div class="aplayer" part="aplayer">
           <div class="aplayer-tap-layer"></div>
           <div class="aplayer-chrome">
@@ -2471,7 +3199,15 @@
               <button class="sheet-toggle" data-key="floatingBarEnabled"></button>
             </div>
             <div class="sheet-row">
-              <div>拖动时暂停加速解码<small>像苹果播放器一样顺滑出画面，松手恢复</small></div>
+              <div>🎬 苹果手摇放映机<small>正向拖动实时变速连续播放(0.15×~16×)，拖越快放越快</small></div>
+              <button class="sheet-toggle" data-key="livePlaybackScrub"></button>
+            </div>
+            <div class="sheet-row">
+              <div>🎞 预加载帧磁带<small>后台预载直链关键帧+缓存已看帧，倒拖/飞甩连续如视频</small></div>
+              <button class="sheet-toggle" data-key="preloadFrameTape"></button>
+            </div>
+            <div class="sheet-row">
+              <div>拖动时暂停加速解码<small>关闭手摇模式或大跨度跳转时加速出帧，松手恢复</small></div>
               <button class="sheet-toggle" data-key="pauseWhileScrubbing"></button>
             </div>
             <div class="sheet-row">
@@ -2530,9 +3266,19 @@
       shadow.appendChild(style);
       shadow.appendChild(container);
 
+      const tapeCanvas = shadow.querySelector('.tape-preview');
+      let tapeCtx = null;
+      try {
+        if (tapeCanvas && typeof tapeCanvas.getContext === 'function') {
+          tapeCtx = tapeCanvas.getContext('2d', { alpha: false });
+        }
+      } catch (_) {}
+
       this.ui = {
         host,
         shadow,
+        tapeCanvas,
+        tapeCtx,
         aplayer: shadow.querySelector('.aplayer'),
         apTapLayer: shadow.querySelector('.aplayer-tap-layer'),
         apMuteBtn: shadow.querySelector('.ap-mute-btn'),

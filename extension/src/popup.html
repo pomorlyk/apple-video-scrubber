@@ -161,8 +161,30 @@
 
       <div class="row">
         <div>
+          <div class="label">🎬 苹果手摇放映机模式</div>
+          <div class="desc">正向拖动实时变速连续播放 (0.15×~16×)，拖越快放越快</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="livePlaybackScrub" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">🎞 预加载帧磁带</div>
+          <div class="desc">后台预载直链关键帧+缓存已看帧，倒拖/飞甩连续如视频</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="preloadFrameTape" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row">
+        <div>
           <div class="label">拖动时暂停加速解码</div>
-          <div class="desc">避免音频卡顿、优先实时渲染画面，松手恢复</div>
+          <div class="desc">大跨度跳转时优先渲染画面，松手自动恢复播放</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="pauseWhileScrubbing" />

@@ -19,6 +19,8 @@
     fastSwipeBoost: true,
     fixedSecondsPerScreen: 180,
     pauseWhileScrubbing: true,
+    livePlaybackScrub: true,
+    preloadFrameTape: true,
     useFastSeek: true,
     minSeekIntervalMs: 16,
     hapticFeedback: true,
@@ -56,6 +58,8 @@
     $('floatingBarEnabled').checked = Boolean(config.floatingBarEnabled);
     $('floatingBarLocked').checked = Boolean(config.floatingBarLocked);
     $('pauseWhileScrubbing').checked = Boolean(config.pauseWhileScrubbing);
+    $('livePlaybackScrub').checked = config.livePlaybackScrub !== false;
+    $('preloadFrameTape').checked = config.preloadFrameTape !== false;
     $('useFastSeek').checked = Boolean(config.useFastSeek);
     $('hapticFeedback').checked = Boolean(config.hapticFeedback);
     $('fastSwipeBoost').checked = config.fastSwipeBoost !== false;
@@ -101,6 +105,8 @@
       'floatingBarEnabled',
       'floatingBarLocked',
       'pauseWhileScrubbing',
+      'livePlaybackScrub',
+      'preloadFrameTape',
       'useFastSeek',
       'hapticFeedback',
       'fastSwipeBoost',
