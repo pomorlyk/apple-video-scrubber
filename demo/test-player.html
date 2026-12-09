@@ -1,0 +1,285 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>丝滑进度条 · 离线测试播放器</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0d0e12;
+      color: #f5f5f7;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      min-height: 180vh;
+      padding: 18px 14px 120px;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+    h1 { font-size: 20px; font-weight: 700; }
+    .sub { color: rgba(255,255,255,0.65); font-size: 13px; line-height: 1.5; }
+    .player-box {
+      position: relative;
+      background: #000;
+      border-radius: 16px;
+      overflow: hidden;
+      border: 1px solid rgba(255,255,255,0.12);
+      aspect-ratio: 16 / 9;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+    video {
+      width: 100%;
+      height: 100%;
+      display: block;
+      background: #000;
+    }
+    .loader {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      background: rgba(10,10,14,0.88);
+      font-size: 14px;
+      z-index: 2;
+    }
+    .loader.hidden { display: none; }
+    .bar {
+      width: 220px;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(255,255,255,0.16);
+      overflow: hidden;
+    }
+    .bar-fill {
+      width: 0%;
+      height: 100%;
+      background: #0a84ff;
+      transition: width 0.1s linear;
+    }
+    .card {
+      background: rgba(255,255,255,0.06);
+      border: 1px solid rgba(255,255,255,0.1);
+      border-radius: 14px;
+      padding: 14px;
+      font-size: 13px;
+      line-height: 1.65;
+    }
+    .card h2 { font-size: 14px; margin-bottom: 6px; color: #64d2ff; }
+    .card ul { padding-left: 18px; }
+    .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .demo-btn {
+      padding: 9px 14px;
+      border-radius: 10px;
+      border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(255,255,255,0.1);
+      color: #fff;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .touch-pad {
+      height: 220px;
+      border-radius: 16px;
+      border: 1px dashed rgba(255,255,255,0.22);
+      background: linear-gradient(135deg, rgba(10,132,255,0.12), rgba(94,92,230,0.12));
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      padding: 16px;
+      gap: 6px;
+      color: rgba(255,255,255,0.8);
+    }
+    .touch-pad small { color: rgba(255,255,255,0.55); }
+    code {
+      background: rgba(255,255,255,0.14);
+      padding: 1px 5px;
+      border-radius: 5px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h1>丝滑进度条 · 离线实时预览测试页</h1>
+    <p class="sub">本页面会自动生成一段带精确时间戳与旋转指针的本地测试视频，无需联网即可验证实时画面跟随与苹果可变精细度手势。</p>
+
+    <div class="player-box" id="playerBox">
+      <div class="loader" id="loader">
+        <div id="loaderText">正在合成 20 秒带时间戳的测试视频...</div>
+        <div class="bar"><div class="bar-fill" id="barFill"></div></div>
+      </div>
+      <video id="demoVideo" controls playsinline webkit-playsinline muted loop></video>
+    </div>
+
+    <div class="btn-row">
+      <button class="demo-btn" id="fsBtn">全屏播放测试</button>
+      <button class="demo-btn" id="openSetBtn">打开页内快捷设置</button>
+      <label class="demo-btn" style="display:inline-flex;align-items:center;gap:6px;">
+        选择本地视频文件测试
+        <input type="file" id="fileInput" accept="video/*" style="display:none" />
+      </label>
+    </div>
+
+    <div class="touch-pad">
+      <strong>👆 屏幕任意空白区域横滑测试区</strong>
+      <small>手机端：单指在这里左右滑动（不碰到视频也能拖！）<br/>拖动时手指上移=快进，下移=0.5× / 0.2× / 0.06× 精细微调<br/>电脑端：按住 <code>Shift + 鼠标左键</code> 在这里横拖，或直接拖动底部悬浮进度条</small>
+    </div>
+
+    <div class="card">
+      <h2>测试要点</h2>
+      <ul>
+        <li>观察拖动过程中视频画面中的<b>大号时间戳与旋转指针</b>是否实时跟着手指平滑变化。</li>
+        <li>尝试把手指放在底部的<b>悬浮进度条</b>上拖动，按住不放并向下拉，观察精细度无缝切换且进度不跳变。</li>
+        <li>尝试<b>上下滑动页面</b>，验证普通竖向滚动不会误触发进度拖动。</li>
+        <li>点击<b>全屏播放测试</b>，验证全屏下悬浮条与顶部 HUD 依然正常显示。</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- Directly load core engine for instant standalone testing -->
+  <script>
+    if (location.search.indexOf('sim=1') !== -1) {
+      window.__APPLE_SCRUB_FORCE_TOP__ = true;
+    }
+  </script>
+  <script src="../extension/src/scrubber-core.js"></script>
+  <script>
+    (function () {
+      const scrubber = new window.AppleVideoScrubber();
+      const video = document.getElementById('demoVideo');
+      const loader = document.getElementById('loader');
+      const loaderText = document.getElementById('loaderText');
+      const barFill = document.getElementById('barFill');
+
+      document.getElementById('fsBtn').addEventListener('click', () => {
+        const box = document.getElementById('playerBox');
+        if (box.requestFullscreen) box.requestFullscreen();
+        else if (video.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      });
+
+      document.getElementById('openSetBtn').addEventListener('click', () => {
+        scrubber.openSettings(true);
+      });
+
+      document.getElementById('fileInput').addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (!f) return;
+        video.src = URL.createObjectURL(f);
+        video.play().catch(() => {});
+        loader.classList.add('hidden');
+      });
+
+      // Synthesize a 12-second crisp timecode video in-browser via Canvas + MediaRecorder
+      async function generateTestVideo() {
+        const DURATION_SEC = 12;
+        const FPS = 30;
+        const canvas = document.createElement('canvas');
+        canvas.width = 640;
+        canvas.height = 360;
+        const ctx = canvas.getContext('2d');
+
+        if (!canvas.captureStream || typeof MediaRecorder === 'undefined') {
+          loaderText.textContent = '当前环境不支持自动合成，请点击上方「选择本地视频文件测试」';
+          return;
+        }
+
+        const mime = MediaRecorder.isTypeSupported('video/webm;codecs=vp8')
+          ? 'video/webm;codecs=vp8'
+          : MediaRecorder.isTypeSupported('video/webm')
+          ? 'video/webm'
+          : '';
+
+        const stream = canvas.captureStream(FPS);
+        const recorder = mime ? new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: 1200000 }) : new MediaRecorder(stream);
+        const chunks = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+        };
+
+        const done = new Promise((resolve) => {
+          recorder.onstop = () => resolve(new Blob(chunks, { type: mime || 'video/webm' }));
+        });
+
+        recorder.start(250);
+        const startTs = performance.now();
+
+        function drawFrame() {
+          const elapsed = (performance.now() - startTs) / 1000;
+          const t = Math.min(elapsed, DURATION_SEC);
+          const pct = t / DURATION_SEC;
+          barFill.style.width = `${Math.round(pct * 100)}%`;
+          loaderText.textContent = `正在生成测试视频 (${t.toFixed(1)}s / ${DURATION_SEC}s)...`;
+
+          const hue = (t * 30) % 360;
+          const grad = ctx.createLinearGradient(0, 0, 640, 360);
+          grad.addColorStop(0, `hsl(${hue}, 62%, 22%)`);
+          grad.addColorStop(1, `hsl(${(hue + 60) % 360}, 65%, 12%)`);
+          ctx.fillStyle = grad;
+          ctx.fillRect(0, 0, 640, 360);
+
+          // Moving radar dial to make real-time frame changes unmistakable
+          const cx = 145, cy = 180, r = 92;
+          ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+          ctx.lineWidth = 6;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, 0, Math.PI * 2);
+          ctx.stroke();
+
+          const angle = -Math.PI / 2 + pct * Math.PI * 2;
+          ctx.strokeStyle = '#30d158';
+          ctx.lineWidth = 8;
+          ctx.beginPath();
+          ctx.arc(cx, cy, r, -Math.PI / 2, angle);
+          ctx.stroke();
+
+          ctx.strokeStyle = '#ffffff';
+          ctx.lineWidth = 4;
+          ctx.beginPath();
+          ctx.moveTo(cx, cy);
+          ctx.lineTo(cx + Math.cos(angle) * (r - 12), cy + Math.sin(angle) * (r - 12));
+          ctx.stroke();
+
+          // Large timecode
+          ctx.fillStyle = '#ffffff';
+          ctx.font = 'bold 64px ui-monospace, SFMono-Regular, Menlo, monospace';
+          ctx.fillText(`${t.toFixed(2)}s`, 280, 178);
+
+          ctx.fillStyle = 'rgba(255,255,255,0.72)';
+          ctx.font = '600 22px -apple-system, sans-serif';
+          ctx.fillText(`Frame #${Math.floor(t * FPS)}`, 284, 222);
+
+          // Bottom moving progress strip
+          ctx.fillStyle = 'rgba(255,255,255,0.18)';
+          ctx.fillRect(40, 315, 560, 10);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(40, 315, 560 * pct, 10);
+
+          if (elapsed < DURATION_SEC) {
+            requestAnimationFrame(drawFrame);
+          } else {
+            recorder.stop();
+          }
+        }
+
+        requestAnimationFrame(drawFrame);
+        const blob = await done;
+        video.src = URL.createObjectURL(blob);
+        loader.classList.add('hidden');
+        video.play().catch(() => {});
+      }
+
+      generateTestVideo();
+    })();
+  </script>
+</body>
+</html>

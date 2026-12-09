@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>三星 Galaxy Z Fold 8 (标准版) · 真实比例模拟器</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #0b0c10;
+      color: #f5f5f7;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 14px 16px 28px;
+      gap: 12px;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.1);
+      padding: 8px 12px;
+      border-radius: 16px;
+    }
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      margin-right: 6px;
+      color: #64d2ff;
+    }
+    .mode-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      background: rgba(255, 255, 255, 0.08);
+      color: #fff;
+      padding: 7px 12px;
+      border-radius: 10px;
+      font-size: 12.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s ease, border-color 0.15s ease;
+    }
+    .mode-btn.active {
+      background: #0a84ff;
+      border-color: #389bff;
+    }
+    .meta {
+      font-size: 12px;
+      color: rgba(255, 255, 255, 0.68);
+      text-align: center;
+    }
+    .stage {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 12px;
+      border-radius: 26px;
+      background: linear-gradient(145deg, #1b1d24, #101116);
+      border: 2px solid rgba(255, 255, 255, 0.16);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      position: relative;
+      transition: all 0.25s cubic-bezier(0.2, 0.85, 0.3, 1);
+    }
+    .device-shell {
+      position: relative;
+      border-radius: 18px;
+      overflow: hidden;
+      background: #000;
+      transition: width 0.25s ease, height 0.25s ease;
+    }
+    iframe {
+      display: block;
+      width: 100%;
+      height: 100%;
+      border: none;
+      background: #0d0e12;
+    }
+    .crease-v {
+      position: absolute;
+      top: 0; bottom: 0; left: 50%;
+      width: 2px;
+      transform: translateX(-50%);
+      background: linear-gradient(180deg, rgba(255,255,255,0.03), rgba(255,255,255,0.14), rgba(255,255,255,0.03));
+      pointer-events: none;
+      display: none;
+    }
+    .crease-h {
+      position: absolute;
+      left: 0; right: 0; top: 50%;
+      height: 2px;
+      transform: translateY(-50%);
+      background: linear-gradient(90deg, rgba(255,255,255,0.03), rgba(255,255,255,0.14), rgba(255,255,255,0.03));
+      pointer-events: none;
+      display: none;
+    }
+    .device-shell.crease-vertical .crease-v { display: block; }
+    .device-shell.crease-horizontal .crease-h { display: block; }
+    .gesture-bar {
+      position: absolute;
+      bottom: 5px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 108px;
+      height: 4px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.35);
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="toolbar">
+    <span class="title">三星 Z Fold 8 标准版</span>
+    <button class="mode-btn active" data-mode="unfolded">📖 展开 4:3 内屏 (816×616)</button>
+    <button class="mode-btn" data-mode="cover">📱 10:16 宽外屏 (416×657)</button>
+    <button class="mode-btn" data-mode="portrait">📐 竖持 3:4 内屏 (616×816)</button>
+    <button class="mode-btn" data-mode="split">🪟 左右分屏 (408×616)</button>
+  </div>
+  <div class="meta" id="metaText">当前：7.6" 4:3 展开内屏 (2448×1848 @3x → 816×616) — 右手悬浮条偏右停靠，可自由调宽高并 🔒 固定</div>
+
+  <div class="stage">
+    <div class="device-shell crease-vertical" id="shell" style="width:816px;height:616px;">
+      <iframe id="simFrame" src="./test-player.html?sim=1"></iframe>
+      <div class="crease-v"></div>
+      <div class="crease-h"></div>
+      <div class="gesture-bar"></div>
+    </div>
+  </div>
+
+  <script>
+    const PRESETS = {
+      unfolded: {
+        w: 816,
+        h: 616,
+        crease: 'crease-vertical',
+        desc: '7.6" 4:3 展开内屏 (2448×1848 @3x → 816×616) — 原生横向宽屏，右手悬浮条默认靠右 340px',
+      },
+      cover: {
+        w: 416,
+        h: 657,
+        crease: '',
+        desc: '5.5" 10:16 胖宽外屏 (1248×1972 @3x → 416×657) — 宽外屏独立记忆位置，单手极顺手',
+      },
+      portrait: {
+        w: 616,
+        h: 816,
+        crease: 'crease-horizontal',
+        desc: '7.6" 3:4 竖持内屏 (1848×2448 @3x → 616×816) — 水平折痕参考线（亦适合悬停模式 Flex Mode）',
+      },
+      split: {
+        w: 408,
+        h: 616,
+        crease: '',
+        desc: '4:3 内屏左右分屏单窗 (408×616) — 半屏看视频同时聊微信/记笔记',
+      },
+    };
+
+    const shell = document.getElementById('shell');
+    const metaText = document.getElementById('metaText');
+    const btns = document.querySelectorAll('.mode-btn');
+
+    function setPreset(key) {
+      const p = PRESETS[key];
+      if (!p) return;
+      shell.style.width = p.w + 'px';
+      shell.style.height = p.h + 'px';
+      shell.className = 'device-shell' + (p.crease ? ' ' + p.crease : '');
+      metaText.textContent = '当前：' + p.desc;
+      btns.forEach((b) => b.classList.toggle('active', b.getAttribute('data-mode') === key));
+    }
+
+    btns.forEach((btn) => {
+      btn.addEventListener('click', () => setPreset(btn.getAttribute('data-mode')));
+    });
+  </script>
+</body>
+</html>

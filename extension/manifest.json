@@ -1,0 +1,38 @@
+{
+  "manifest_version": 3,
+  "name": "丝滑进度条 · Apple-Style Video Scrubber",
+  "short_name": "丝滑进度条",
+  "version": "1.0.0",
+  "description": "安卓/桌面浏览器视频进度条增强：屏幕任意位置横滑 + 可移动悬浮进度条，支持苹果风格可变精细度与实时画面预览。",
+  "permissions": [
+    "storage",
+    "activeTab"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "action": {
+    "default_title": "丝滑进度条设置",
+    "default_popup": "src/popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "src/scrubber-core.js",
+        "src/content.js"
+      ],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
