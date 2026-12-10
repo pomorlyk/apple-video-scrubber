@@ -95,8 +95,8 @@ $UserscriptHeader = @"
 // ==UserScript==
 // @name         丝滑进度条 · Apple-Style Video Scrubber
 // @namespace    https://local.apple-video-scrubber/
-// @version      2.0.0
-// @description  安卓/桌面浏览器视频进度条终极引擎：苹果手摇放映机(0.15×~16×) + 15fps高密倒放环 + 双路并行预载 + B站/YouTube官方雪碧流 + One-Euro零滞后防抖。
+// @version      3.0.0
+// @description  极简流畅的安卓/桌面视频进度条增强：不暂停、不黑屏、高容错任意位置横滑 + 唯一可移动缩放锁定悬浮进度条。
 // @match        *://*/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -146,9 +146,9 @@ $UserscriptBootstrap = @"
 
   try {
     if (typeof GM_registerMenuCommand === 'function' && window.top === window) {
-      GM_registerMenuCommand('🍎 切换苹果/原生播放器', () => scrubber.togglePlayerMode());
-      GM_registerMenuCommand('⚙ 打开丝滑进度条设置', () => scrubber.openSettings(true));
-      GM_registerMenuCommand('↺ 重置悬浮进度条位置', () => scrubber.resetFloatingBarPosition());
+      GM_registerMenuCommand('🍎 隐藏/恢复原生控制条', () => scrubber.toggleNativeControls());
+      GM_registerMenuCommand('⚙ 打开进度条设置', () => scrubber.openSettings(true));
+      GM_registerMenuCommand('↺ 重置进度条位置', () => scrubber.resetFloatingBarPosition());
     }
   } catch (_) {}
 })();

@@ -12,8 +12,8 @@
       <div class="brand">
         <div class="logo">▶</div>
         <div>
-          <h1>丝滑进度条</h1>
-          <p class="subtitle">Apple-Style Real-Time Scrubber</p>
+          <h1>丝滑进度条 v3.0</h1>
+          <p class="subtitle">极简流畅 · 不暂停不黑屏</p>
         </div>
       </div>
       <label class="switch" title="全局总开关">
@@ -31,19 +31,7 @@
     </div>
 
     <section class="group">
-      <div class="group-title">操控方式</div>
-
-      <div class="row">
-        <div>
-          <div class="label">播放器外观模式</div>
-          <div class="desc">智能模式自动接管原生控件，大站保留原按钮</div>
-        </div>
-        <select id="playerMode">
-          <option value="auto">智能接管（推荐）</option>
-          <option value="apple">🍎 强制苹果接管</option>
-          <option value="floating">原生 + 悬浮进度条</option>
-        </select>
-      </div>
+      <div class="group-title">核心开关</div>
 
       <div class="row" id="siteToggleRow" style="display:none">
         <div>
@@ -58,8 +46,8 @@
 
       <div class="row">
         <div>
-          <div class="label">任意位置横滑手势</div>
-          <div class="desc">手指放屏幕任何地方横滑即可实时调进度</div>
+          <div class="label">屏幕任意横滑</div>
+          <div class="desc">横向滑多少走多少，上下晃动不误触</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="gestureEnabled" />
@@ -69,8 +57,19 @@
 
       <div class="row">
         <div>
-          <div class="label">悬浮进度条</div>
-          <div class="desc">可拖放到顺手位置，支持下拉精细微调</div>
+          <div class="label">隐藏原生控制条</div>
+          <div class="desc">普通网页自动隐藏默认条，避免双进度条</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="hideNativeControls" />
+          <span class="slider"></span>
+        </label>
+      </div>
+
+      <div class="row">
+        <div>
+          <div class="label">显示可移动进度条</div>
+          <div class="desc">按住左侧 ⋮⋮ 可拖放到屏幕任意位置</div>
         </div>
         <label class="switch">
           <input type="checkbox" id="floatingBarEnabled" />
@@ -80,7 +79,7 @@
 
       <div class="row">
         <div>
-          <div class="label">🔒 固定悬浮条位置</div>
+          <div class="label">🔒 固定进度条位置</div>
           <div class="desc">锁定后隐藏拖动手柄，防单手误移</div>
         </div>
         <label class="switch">
@@ -88,10 +87,22 @@
           <span class="slider"></span>
         </label>
       </div>
+    </section>
+
+    <section class="group">
+      <div class="group-title">手感与尺寸</div>
 
       <div class="row col">
         <div class="row-head">
-          <span class="label">悬浮条宽度（大屏单手友好）</span>
+          <span class="label">横滑灵敏度（划过一屏的秒数）</span>
+          <span class="badge" id="secValue">90 秒</span>
+        </div>
+        <input type="range" id="secondsPerScreen" min="30" max="240" step="10" />
+      </div>
+
+      <div class="row col">
+        <div class="row-head">
+          <span class="label">进度条宽度</span>
           <span class="badge" id="barWidthValue">340 px</span>
         </div>
         <input type="range" id="floatingBarWidth" min="220" max="520" step="10" />
@@ -99,137 +110,20 @@
 
       <div class="row col">
         <div class="row-head">
-          <span class="label">悬浮条大小缩放</span>
+          <span class="label">进度条大小缩放</span>
           <span class="badge" id="barScaleValue">100%</span>
         </div>
         <input type="range" id="floatingBarScale" min="80" max="135" step="5" />
       </div>
-
-      <div class="row">
-        <div>
-          <div class="label">横滑触发范围</div>
-          <div class="desc">防止影响非全屏时的横向轮播图</div>
-        </div>
-        <select id="swipeScope">
-          <option value="anywhere">全屏任意位置</option>
-          <option value="videoOnly">仅视频区/全屏</option>
-        </select>
-      </div>
-    </section>
-
-    <section class="group">
-      <div class="group-title">灵敏度与实时画面</div>
-
-      <div class="row">
-        <div>
-          <div class="label">灵敏度模式</div>
-          <div class="desc">智能自适应按视频长度提速，长片不再龟速</div>
-        </div>
-        <select id="sensitivityMode">
-          <option value="apple">苹果智能自适应（推荐）</option>
-          <option value="proportional">全片 100% 映射</option>
-          <option value="fixed">固定秒数/屏</option>
-        </select>
-      </div>
-
-      <div class="row col">
-        <div class="row-head">
-          <span class="label">滑动灵敏度倍率（越大越快）</span>
-          <span class="badge" id="sensMultValue">1.2×</span>
-        </div>
-        <input type="range" id="sensitivityMultiplierPct" min="50" max="300" step="10" />
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">⚡ 快滑自动加速</div>
-          <div class="desc">快速甩动自动提速，慢滑依然精细准确</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="fastSwipeBoost" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="row col">
-        <div class="row-head">
-          <span class="label">固定模式秒数（划过一屏的秒数）</span>
-          <span class="badge" id="secValue">180 秒</span>
-        </div>
-        <input type="range" id="fixedSecondsPerScreen" min="30" max="600" step="15" />
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">🎬 苹果手摇放映机模式</div>
-          <div class="desc">正向拖动实时变速连续播放 (0.15×~16×)，拖越快放越快</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="livePlaybackScrub" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">🎞 三层预载磁带 & 雪碧流</div>
-          <div class="desc">15fps高密倒放环 + 双路并行预载 + B站/YouTube官方雪碧图</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="preloadFrameTape" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">拖动时暂停加速解码</div>
-          <div class="desc">大跨度跳转时优先渲染画面，松手自动恢复播放</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="pauseWhileScrubbing" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">极速预览 (fastSeek)</div>
-          <div class="desc">拖动中优先关键帧响应，松手精确帧定格</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="useFastSeek" />
-          <span class="slider"></span>
-        </label>
-      </div>
-
-      <div class="row col">
-        <div class="row-head">
-          <span class="label">最小画面刷新间隔（越小越丝滑）</span>
-          <span class="badge" id="intervalValue">16 ms</span>
-        </div>
-        <input type="range" id="minSeekIntervalMs" min="0" max="100" step="4" />
-      </div>
-
-      <div class="row">
-        <div>
-          <div class="label">切档位轻震动反馈</div>
-          <div class="desc">安卓端切换精细度档位时提供触感提示</div>
-        </div>
-        <label class="switch">
-          <input type="checkbox" id="hapticFeedback" />
-          <span class="slider"></span>
-        </label>
-      </div>
     </section>
 
     <div class="actions">
-      <button class="btn" id="resetPosBtn">重置悬浮条位置</button>
+      <button class="btn" id="resetPosBtn">重置位置与解锁</button>
     </div>
 
     <footer class="tip">
-      <strong>苹果级手感提示：</strong>按住进度条或屏幕横滑后，<b>只要不松手，滑到屏幕任何角落都能继续拖</b>。<br/>
-      拖动进度条时手指远离进度条（上移或下移）进 0.5× / 0.25× / 0.08× 精细微调；电脑可按 <code>Shift + 左键</code> 横拖。
+      拖动中保持播放仅临时静音，松手即续播；严格等待解码上屏，快滑不黑屏。<br/>
+      电脑端可按住 <code>Shift + 鼠标左键</code> 横拖，或直接拖底部进度条。
     </footer>
   </div>
   <script src="popup.js"></script>

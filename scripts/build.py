@@ -69,9 +69,9 @@ userscript_bootstrap = """
 
   try {
     if (typeof GM_registerMenuCommand === 'function' && window.top === window) {
-      GM_registerMenuCommand('🍎 切换苹果/原生播放器', () => scrubber.togglePlayerMode());
-      GM_registerMenuCommand('⚙ 打开丝滑进度条设置', () => scrubber.openSettings(true));
-      GM_registerMenuCommand('↺ 重置悬浮进度条位置', () => scrubber.resetFloatingBarPosition());
+      GM_registerMenuCommand('🍎 隐藏/恢复原生控制条', () => scrubber.toggleNativeControls());
+      GM_registerMenuCommand('⚙ 打开进度条设置', () => scrubber.openSettings(true));
+      GM_registerMenuCommand('↺ 重置进度条位置', () => scrubber.resetFloatingBarPosition());
     }
   } catch (_) {}
 })();
