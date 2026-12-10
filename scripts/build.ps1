@@ -95,7 +95,7 @@ $UserscriptHeader = @"
 // ==UserScript==
 // @name         丝滑进度条 · Apple-Style Video Scrubber
 // @namespace    https://local.apple-video-scrubber/
-// @version      3.1.0
+// @version      3.2.0
 // @description  极简流畅的安卓/桌面视频进度条增强：不暂停、不黑屏、高容错任意位置横滑 + 唯一可移动缩放锁定悬浮进度条。
 // @match        *://*/*
 // @grant        GM_getValue

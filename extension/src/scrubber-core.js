@@ -104,28 +104,63 @@
   }
 
   /**
-   * SmoothSeekEngine (v3.0):
-   * - NEVER calls video.pause() during scrubbing -> playback stays continuous, zero post-drag stuck pause!
-   * - Temporarily mutes audio during drag and restores synchronously on release.
-   * - Respects hardware decoder completion (waits for `seeked` + frame paint) with adaptive cadence
-   *   so fast swiping NEVER flushes Android MediaCodec into a black screen.
+   * SmoothSeekEngine (v3.2 — Continuous Video Motion Engine):
+   * - Forward drag (0.06x ~ 16x, buffered): Uses closed-loop native `video.playbackRate` so hardware
+   *   decoder plays sequentially at full 60/120fps — ZERO GOP re-decode, ZERO stutter, looks like real video!
+   * - Finger pause mid-drag: Sets `playbackRate = 0` (clean freeze frame WITHOUT calling `video.pause()`).
+   * - Reverse drag / huge jump (>16s or unbuffered): Holds `playbackRate = 0` and runs 0ms-overhead
+   *   single-in-flight seek gated by `seeked` + `requestVideoFrameCallback` (32ms fallback) — max decoder
+   *   framerate with ZERO black-screen buffer flushes!
+   * - Release: Synchronously restores exact original playbackRate & muted state inside `touchend`!
    */
   class SmoothSeekEngine {
     constructor() {
       this.video = null;
       this.range = null;
       this.active = false;
+      this.wasPlaying = false;
       this.wasMuted = false;
+      this.wasRate = 1;
       this.didMute = false;
       this.inFlight = false;
-      this.lastDispatchTs = 0;
+      this.lastRateApplied = -1;
       this.lastDispatchedTime = -1;
-      this.pendingTime = null;
-      this.avgSeekMs = 75;
-      this.paceTimer = null;
+      this.targetTime = null;
+      this.lastTargetTime = 0;
+      this.lastMoveTs = 0;
+      this.fingerVel = 0; // smoothed video seconds per real second
+      this.loopRaf = null;
       this.stallTimer = null;
       this.vfcHandle = null;
+      this.vfcFallbackTimer = null;
       this._boundOnSeeked = this._onSeeked.bind(this);
+    }
+
+    _setRate(video, rate) {
+      if (!video) return;
+      const clamped = rate <= 0.01 ? 0 : clamp(rate, 0.0625, 16);
+      if (Math.abs(clamped - this.lastRateApplied) < 0.035 && !(clamped === 0 && this.lastRateApplied !== 0)) {
+        return;
+      }
+      try {
+        video.playbackRate = clamped;
+        this.lastRateApplied = clamped;
+      } catch (_) {}
+    }
+
+    _isBufferedForShuttle(video, fromT, toT) {
+      try {
+        const b = video.buffered;
+        if (!b || b.length === 0) return video.readyState >= 3;
+        for (let i = 0; i < b.length; i++) {
+          if (fromT >= b.start(i) - 0.5 && fromT <= b.end(i) + 0.5) {
+            return toT <= b.end(i) + 1.2;
+          }
+        }
+        return false;
+      } catch (_) {
+        return video.readyState >= 3;
+      }
     }
 
     begin(video) {
@@ -136,14 +171,19 @@
       this.video = video;
       this.range = range;
       this.active = true;
+      this.wasPlaying = !video.paused && !video.ended;
       this.wasMuted = Boolean(video.muted);
+      this.wasRate = Number.isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
       this.didMute = false;
       this.inFlight = Boolean(video.seeking);
-      this.lastDispatchTs = 0;
+      this.lastRateApplied = this.wasRate;
       this.lastDispatchedTime = video.currentTime;
-      this.pendingTime = video.currentTime;
+      this.targetTime = video.currentTime;
+      this.lastTargetTime = video.currentTime;
+      this.lastMoveTs = performance.now();
+      this.fingerVel = 0;
 
-      // Mute quietly while scrubbing instead of pausing playback
+      // Mute quietly BEFORE changing playbackRate so audio hardware never clicks or stalls
       if (!this.wasMuted) {
         try {
           video.muted = true;
@@ -151,50 +191,100 @@
         } catch (_) {}
       }
 
+      // Freeze at rate=0 without calling pause() — keeps hardware decoder warm and avoids Android pause-lock!
+      this._setRate(video, 0);
+      if (video.paused && !video.ended) {
+        try {
+          const p = video.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
+        } catch (_) {}
+      }
+
       video.addEventListener('seeked', this._boundOnSeeked);
+      this._startLoop();
       return range;
     }
 
     scrubTo(targetTime) {
       if (!this.active || !this.video || !this.range) return;
       const clamped = clamp(targetTime, this.range.min, this.range.max);
-      this.pendingTime = clamped;
+      const now = performance.now();
+      const dtSec = Math.max(0.004, (now - this.lastMoveTs) / 1000);
+      const instVel = (clamped - this.lastTargetTime) / dtSec;
+      // Exponential smoothing prevents quantized touch pixel jitter from spiking playbackRate
+      this.fingerVel = this.fingerVel * 0.55 + clamp(instVel, -60, 60) * 0.45;
+      this.lastTargetTime = clamped;
+      this.lastMoveTs = now;
+      this.targetTime = clamped;
+    }
 
-      const minGap = clamp(this.avgSeekMs * 0.9, 65, 180);
-      const elapsed = performance.now() - this.lastDispatchTs;
-
-      if (!this.inFlight && !this.video.seeking && elapsed >= minGap) {
-        if (Math.abs(clamped - this.lastDispatchedTime) >= 0.08) {
-          this._dispatch(clamped, false);
+    _startLoop() {
+      if (this.loopRaf !== null) cancelAnimationFrame(this.loopRaf);
+      const tick = () => {
+        if (!this.active || !this.video || !this.range) {
+          this.loopRaf = null;
+          return;
         }
-      } else if (!this.paceTimer) {
-        const wait = this.inFlight ? minGap : Math.max(12, minGap - elapsed);
-        this.paceTimer = setTimeout(() => {
-          this.paceTimer = null;
-          this._flushIfReady();
-        }, wait);
+        this._stepFrame();
+        this.loopRaf = requestAnimationFrame(tick);
+      };
+      this.loopRaf = requestAnimationFrame(tick);
+    }
+
+    _stepFrame() {
+      const video = this.video;
+      const target = this.targetTime;
+      if (!video || target === null) return;
+
+      const idleMs = performance.now() - this.lastMoveTs;
+      if (idleMs > 42) {
+        this.fingerVel *= 0.55;
+        if (Math.abs(this.fingerVel) < 0.05) this.fingerVel = 0;
       }
+
+      // Strictly wait while a seek is decoding/painting -> ZERO overlapping seeks, ZERO black frames!
+      if (this.inFlight || video.seeking) return;
+
+      const actual = video.currentTime;
+      const err = target - actual;
+
+      // 1. Holding still on exact frame -> clean rate=0 freeze (no pause!)
+      if (Math.abs(err) <= 0.045 && Math.abs(this.fingerVel) < 0.08) {
+        this._setRate(video, 0);
+        return;
+      }
+
+      // 2. Forward continuous playback regime (0.0625x .. 16x real 60/120fps decoded video!)
+      if (
+        err > 0.03 &&
+        err <= 16.0 &&
+        !video.paused &&
+        !video.ended &&
+        this._isBufferedForShuttle(video, actual, target)
+      ) {
+        const desiredRate = clamp(Math.max(0, this.fingerVel) + err * 5.2, 0.0625, 16.0);
+        this._setRate(video, desiredRate);
+        return;
+      }
+
+      // 3. Reverse drag OR huge forward jump (>16s) OR unbuffered jump -> 0ms-overhead rVFC-gated seek
+      this._setRate(video, 0);
+      if (Math.abs(target - this.lastDispatchedTime) < 0.035 && Math.abs(err) < 0.06) {
+        return;
+      }
+      this._dispatchSeek(target);
     }
 
-    _flushIfReady() {
-      if (!this.active || !this.video || this.inFlight || this.video.seeking) return;
-      if (this.pendingTime === null) return;
-      if (Math.abs(this.pendingTime - this.lastDispatchedTime) < 0.08) return;
-      this._dispatch(this.pendingTime, false);
-    }
-
-    _dispatch(t, isFinal) {
+    _dispatchSeek(t) {
       if (!this.video) return;
-      clearTimeout(this.paceTimer);
-      this.paceTimer = null;
       clearTimeout(this.stallTimer);
+      clearTimeout(this.vfcFallbackTimer);
 
       this.inFlight = true;
-      this.lastDispatchTs = performance.now();
       this.lastDispatchedTime = t;
 
       try {
-        if (!isFinal && typeof this.video.fastSeek === 'function') {
+        if (typeof this.video.fastSeek === 'function') {
           this.video.fastSeek(t);
         } else {
           this.video.currentTime = t;
@@ -208,10 +298,9 @@
         }
       }
 
-      // Long stall recovery only (900ms) so we never interrupt healthy hardware decoding
+      // Safety watchdog ONLY for genuine network stalls (900ms), never interrupts healthy decoding
       this.stallTimer = setTimeout(() => {
         this.inFlight = false;
-        this._flushIfReady();
       }, 900);
     }
 
@@ -219,29 +308,21 @@
       clearTimeout(this.stallTimer);
       this.stallTimer = null;
 
-      const dt = performance.now() - this.lastDispatchTs;
-      if (dt > 8 && dt < 800) {
-        this.avgSeekMs = this.avgSeekMs * 0.65 + dt * 0.35;
-      }
-
+      let released = false;
       const release = () => {
+        if (released) return;
+        released = true;
+        clearTimeout(this.vfcFallbackTimer);
+        this.vfcFallbackTimer = null;
         this.vfcHandle = null;
         this.inFlight = false;
-        if (!this.active) return;
-        const minGap = clamp(this.avgSeekMs * 0.9, 65, 180);
-        const elapsed = performance.now() - this.lastDispatchTs;
-        if (elapsed >= minGap) {
-          this._flushIfReady();
-        } else if (!this.paceTimer) {
-          this.paceTimer = setTimeout(() => {
-            this.paceTimer = null;
-            this._flushIfReady();
-          }, minGap - elapsed);
-        }
+        // Immediately step next frame with ZERO artificial sleep!
+        if (this.active) this._stepFrame();
       };
 
-      // Wait for the decoded frame to actually paint before allowing the next seek (prevents black frames)
+      // Wait for real frame presentation via rVFC, with 32ms fallback so rate=0 can never deadlock
       if (this.video && typeof this.video.requestVideoFrameCallback === 'function') {
+        this.vfcFallbackTimer = setTimeout(release, 32);
         try {
           this.vfcHandle = this.video.requestVideoFrameCallback(() => release());
           return;
@@ -253,18 +334,22 @@
     end() {
       if (!this.active || !this.video) return;
       const video = this.video;
-      const finalTime = this.pendingTime;
+      const finalTime = this.targetTime;
+      const wasPlaying = this.wasPlaying;
       const shouldRestoreMute = this.didMute;
       const prevMuted = this.wasMuted;
+      const prevRate = this.wasRate;
 
-      clearTimeout(this.paceTimer);
+      if (this.loopRaf !== null) {
+        cancelAnimationFrame(this.loopRaf);
+        this.loopRaf = null;
+      }
       clearTimeout(this.stallTimer);
-      this.paceTimer = null;
+      clearTimeout(this.vfcFallbackTimer);
       this.stallTimer = null;
+      this.vfcFallbackTimer = null;
       if (this.vfcHandle !== null && typeof video.cancelVideoFrameCallback === 'function') {
-        try {
-          video.cancelVideoFrameCallback(this.vfcHandle);
-        } catch (_) {}
+        try { video.cancelVideoFrameCallback(this.vfcHandle); } catch (_) {}
       }
       this.vfcHandle = null;
       video.removeEventListener('seeked', this._boundOnSeeked);
@@ -273,23 +358,33 @@
       this.inFlight = false;
       this.video = null;
       this.range = null;
-      this.pendingTime = null;
+      this.targetTime = null;
       this.didMute = false;
 
-      // Exact final position only if needed
+      // Restore exact original playbackRate synchronously
+      try {
+        video.playbackRate = prevRate;
+      } catch (_) {}
+
+      // Only issue final seek if meaningfully off target (avoids release glitch when already synced!)
       if (finalTime !== null && Number.isFinite(finalTime)) {
-        if (Math.abs(video.currentTime - finalTime) > 0.15) {
-          try {
-            video.currentTime = finalTime;
-          } catch (_) {}
+        if (Math.abs(video.currentTime - finalTime) > 0.25) {
+          try { video.currentTime = finalTime; } catch (_) {}
         }
       }
 
-      // Restore audio synchronously inside the touchend/mouseup gesture
-      if (shouldRestoreMute) {
+      // Restore original play/pause state & audio synchronously inside user gesture
+      if (!wasPlaying) {
+        try { video.pause(); } catch (_) {}
+      } else if (video.paused && !video.ended) {
         try {
-          video.muted = prevMuted;
+          const p = video.play();
+          if (p && typeof p.catch === 'function') p.catch(() => {});
         } catch (_) {}
+      }
+
+      if (shouldRestoreMute) {
+        try { video.muted = prevMuted; } catch (_) {}
       }
     }
   }
@@ -1005,13 +1100,19 @@
         .hud-buf {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           background: rgba(255, 255, 255, 0.34);
         }
         .hud-fill {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           background: #fff;
         }
 
@@ -1150,14 +1251,20 @@
         .ftrack-buf {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           border-radius: 999px;
           background: rgba(255, 255, 255, 0.36);
         }
         .ftrack-fill {
           position: absolute;
           left: 0; top: 0; bottom: 0;
-          width: 0%;
+          width: 100%;
+          transform-origin: left center;
+          transform: scaleX(0);
+          will-change: transform;
           border-radius: 999px;
           background: #fff;
         }
@@ -1772,17 +1879,17 @@
         return;
       }
 
-      const pct = dur > 0 ? clamp(((cur - min) / dur) * 100, 0, 100) : 0;
-      const bufPct = dur > 0 ? clamp(((bufEnd - min) / dur) * 100, 0, 100) : 0;
+      const ratio = dur > 0 ? clamp((cur - min) / dur, 0, 1) : 0;
+      const bufRatio = dur > 0 ? clamp((bufEnd - min) / dur, 0, 1) : 0;
       const curStr = formatTime(cur - min);
       const durStr = formatTime(dur);
 
       this.ui.fbarCur.textContent = curStr;
       this.ui.fbarDur.textContent = durStr;
       this.ui.miniTime.textContent = curStr;
-      this.ui.fbarFill.style.width = `${pct.toFixed(2)}%`;
-      this.ui.fbarBuf.style.width = `${bufPct.toFixed(2)}%`;
-      this.ui.fbarThumb.style.left = `${pct.toFixed(2)}%`;
+      this.ui.fbarFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      this.ui.fbarBuf.style.transform = `scaleX(${bufRatio.toFixed(4)})`;
+      this.ui.fbarThumb.style.left = `${(ratio * 100).toFixed(2)}%`;
       this.ui.playBtn.textContent = paused ? '▶' : '❚❚';
     }
 
@@ -1791,19 +1898,19 @@
       clearTimeout(this.hudHideTimer);
 
       const relCur = targetTime - range.min;
-      const pct = range.duration > 0 ? clamp((relCur / range.duration) * 100, 0, 100) : 0;
+      const ratio = range.duration > 0 ? clamp(relCur / range.duration, 0, 1) : 0;
       const bufEnd = this.activeVideo
         ? getBufferedEnd(this.activeVideo, targetTime)
         : this.remoteVideoState
         ? this.remoteVideoState.bufferedEnd || targetTime
         : targetTime;
-      const bufPct = range.duration > 0 ? clamp(((bufEnd - range.min) / range.duration) * 100, 0, 100) : 0;
+      const bufRatio = range.duration > 0 ? clamp((bufEnd - range.min) / range.duration, 0, 1) : 0;
 
       this.ui.hudTime.textContent = formatTime(relCur);
       this.ui.hudDur.textContent = `/ ${formatTime(range.duration)}`;
       this.ui.hudDelta.textContent = formatDelta(delta);
-      this.ui.hudFill.style.width = `${pct.toFixed(2)}%`;
-      this.ui.hudBuf.style.width = `${bufPct.toFixed(2)}%`;
+      this.ui.hudFill.style.transform = `scaleX(${ratio.toFixed(4)})`;
+      this.ui.hudBuf.style.transform = `scaleX(${bufRatio.toFixed(4)})`;
       this.ui.hud.classList.add('visible');
     }
 
