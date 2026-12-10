@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         丝滑进度条 · Apple-Style Video Scrubber
 // @namespace    https://local.apple-video-scrubber/
-// @version      3.0.0
+// @version      3.1.0
 // @description  极简流畅的安卓/桌面视频进度条增强：不暂停、不黑屏、高容错任意位置横滑 + 唯一可移动缩放锁定悬浮进度条。
 // @match        *://*/*
 // @grant        GM_getValue
@@ -636,6 +636,13 @@
               v.pause();
             }
           } catch (_) {}
+        } else if (data.type === 'REMOTE_JUMP') {
+          const range = getVideoRange(v);
+          if (range) {
+            try { v.currentTime = clamp(v.currentTime + (Number(data.delta) || 0), range.min, range.max); } catch (_) {}
+          }
+        } else if (data.type === 'REMOTE_SET_RATE') {
+          try { v.playbackRate = Number(data.rate) || 1; } catch (_) {}
         }
       });
     }
@@ -1098,9 +1105,17 @@
           cursor: grabbing;
           background: rgba(10, 132, 255, 0.45);
         }
-        .fbtn.native-btn.active {
-          background: rgba(10, 132, 255, 0.42);
-          box-shadow: inset 0 0 0 1px rgba(100, 210, 255, 0.55);
+        .fbtn.skip-btn {
+          width: 30px;
+          height: 30px;
+          font-size: 10.5px;
+          font-weight: 700;
+          letter-spacing: -0.4px;
+          font-variant-numeric: tabular-nums;
+        }
+        .fbtn.skip-btn.boosting {
+          background: rgba(10, 132, 255, 0.55);
+          box-shadow: inset 0 0 0 1px rgba(100, 210, 255, 0.7);
         }
         .fbtn.mini-pill {
           width: auto;
@@ -1291,6 +1306,7 @@
             <span>⤢</span>
           </button>
           <button class="fbtn play-btn fbar-expanded-only" title="播放/暂停">▶</button>
+          <button class="fbtn skip-btn back-btn fbar-expanded-only" title="快退 10 秒">-10</button>
           <div class="ftrack-wrap fbar-expanded-only">
             <div class="ftrack-labels">
               <span class="fbar-cur">00:00</span>
@@ -1302,7 +1318,7 @@
               <div class="ftrack-thumb"></div>
             </div>
           </div>
-          <button class="fbtn native-btn fbar-expanded-only" title="隐藏/恢复原生控制条">🍎</button>
+          <button class="fbtn skip-btn fwd-btn fbar-expanded-only" title="快进 10 秒（长按 2× 倍速）">+10</button>
           <button class="fbtn gear-btn fbar-expanded-only" title="设置">⚙</button>
           <button class="fbtn collapse-btn fbar-expanded-only" title="收起">—</button>
         </div>
@@ -1370,7 +1386,8 @@
         fbarBuf: shadow.querySelector('.ftrack-buf'),
         fbarFill: shadow.querySelector('.ftrack-fill'),
         fbarThumb: shadow.querySelector('.ftrack-thumb'),
-        nativeBtn: shadow.querySelector('.native-btn'),
+        backBtn: shadow.querySelector('.back-btn'),
+        fwdBtn: shadow.querySelector('.fwd-btn'),
         gearBtn: shadow.querySelector('.gear-btn'),
         collapseBtn: shadow.querySelector('.collapse-btn'),
         sheetBackdrop: shadow.querySelector('.sheet-backdrop'),
@@ -1414,11 +1431,92 @@
         }
       });
 
-      ui.nativeBtn.addEventListener('click', (e) => {
-        e.stopPropagation();
+      // Quick -10s rewind & +10s fast-forward (long-press +10s = temporary 2x speed while holding)
+      const skipBy = (deltaSec) => {
         this._wakeFloatingBar();
-        this.toggleNativeControls();
+        if (this.activeVideo) {
+          const range = getVideoRange(this.activeVideo);
+          if (!range) return;
+          const target = clamp(this.activeVideo.currentTime + deltaSec, range.min, range.max);
+          try { this.activeVideo.currentTime = target; } catch (_) {}
+          this._renderHUD(target, deltaSec, range);
+          this._scheduleHideHUD();
+          this._syncBarMetrics(target, range);
+        } else if (this.remoteVideoState) {
+          const min = this.remoteVideoState.min || 0;
+          const dur = this.remoteVideoState.duration || 1;
+          const max = this.remoteVideoState.max || min + dur;
+          const target = clamp(this.remoteVideoState.currentTime + deltaSec, min, max);
+          this.remoteVideoState.currentTime = target;
+          this._sendRemote({ type: 'REMOTE_JUMP', delta: deltaSec });
+          this._renderHUD(target, deltaSec, { min, max, duration: dur });
+          this._scheduleHideHUD();
+          this._syncBarMetrics(target, { min, max, duration: dur });
+        }
+      };
+
+      ui.backBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        skipBy(-10);
       });
+
+      let holdTimer = null;
+      let isBoosting = false;
+      let savedRate = 1;
+
+      const startFwdHold = () => {
+        clearTimeout(holdTimer);
+        isBoosting = false;
+        holdTimer = setTimeout(() => {
+          isBoosting = true;
+          ui.fwdBtn.classList.add('boosting');
+          ui.fwdBtn.textContent = '2×';
+          if (this.activeVideo) {
+            savedRate = Number.isFinite(this.activeVideo.playbackRate) && this.activeVideo.playbackRate > 0 ? this.activeVideo.playbackRate : 1;
+            try { this.activeVideo.playbackRate = 2; } catch (_) {}
+          } else if (this.remoteVideoState) {
+            savedRate = 1;
+            this._sendRemote({ type: 'REMOTE_SET_RATE', rate: 2 });
+          }
+        }, 320);
+      };
+
+      const endFwdHold = (triggerTap) => {
+        clearTimeout(holdTimer);
+        holdTimer = null;
+        if (isBoosting) {
+          isBoosting = false;
+          ui.fwdBtn.classList.remove('boosting');
+          ui.fwdBtn.textContent = '+10';
+          if (this.activeVideo) {
+            try { this.activeVideo.playbackRate = savedRate; } catch (_) {}
+          } else if (this.remoteVideoState) {
+            this._sendRemote({ type: 'REMOTE_SET_RATE', rate: savedRate });
+          }
+          return;
+        }
+        if (triggerTap) skipBy(10);
+      };
+
+      if (window.PointerEvent) {
+        ui.fwdBtn.addEventListener('pointerdown', (e) => {
+          if (e.button !== 0 && e.pointerType === 'mouse') return;
+          e.stopPropagation();
+          try { ui.fwdBtn.setPointerCapture(e.pointerId); } catch (_) {}
+          startFwdHold();
+        });
+        ui.fwdBtn.addEventListener('pointerup', (e) => {
+          e.stopPropagation();
+          try { ui.fwdBtn.releasePointerCapture(e.pointerId); } catch (_) {}
+          endFwdHold(true);
+        });
+        ui.fwdBtn.addEventListener('pointercancel', () => endFwdHold(false));
+      } else {
+        ui.fwdBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          skipBy(10);
+        });
+      }
 
       ui.collapseBtn.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -1654,10 +1752,6 @@
       const allowInThisFrame = this.isTopFrame || Boolean(getFullscreenElement());
       const show = Boolean(this.config.enabled && this.config.floatingBarEnabled && hasVideo && allowInThisFrame);
       this.ui.fbar.classList.toggle('shown', show);
-      if (this.ui.nativeBtn) {
-        const hiding = Boolean(this.config.hideNativeControls && this.activeVideo && this._videoOriginallyHadControls(this.activeVideo));
-        this.ui.nativeBtn.classList.toggle('active', hiding);
-      }
     }
 
     _syncBarMetrics(overrideTime = null, overrideRange = null) {
@@ -1792,7 +1886,7 @@
 
   try {
     if (typeof GM_registerMenuCommand === 'function' && window.top === window) {
-      GM_registerMenuCommand('🍎 隐藏/恢复原生控制条', () => scrubber.toggleNativeControls());
+      GM_registerMenuCommand('隐藏/恢复原生控制条', () => scrubber.toggleNativeControls());
       GM_registerMenuCommand('⚙ 打开进度条设置', () => scrubber.openSettings(true));
       GM_registerMenuCommand('↺ 重置进度条位置', () => scrubber.resetFloatingBarPosition());
     }
